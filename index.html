@@ -222,7 +222,7 @@
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
     if (e.code === 'Enter' && winner) restartMatch();
-    if (e.code === 'KeyM' && !e.repeat) toggleMusic();
+    if (e.code === 'KeyM' && !e.repeat) cycleMusic();
   });
   addEventListener('keyup', e => keys.delete(e.code));
   addEventListener('blur', () => keys.clear());
@@ -240,7 +240,7 @@
       audioCtx = new AC();
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
-    if (musicOn && !musicTimer) startMusic();   // music begins on the first key press / click
+    if (musicMode > 0 && !musicTimer) startMusic();   // music begins on the first key press / click
   }
   const screamFile = new Audio('sounds/Wilhelm_Scream.ogg');
   let screamFileOk = false;
@@ -370,118 +370,233 @@
     o.stop(t + 0.15);
   }
 
-  // ---------- Background music (original 8-bit loop, synthesized) ----------
-  // 8 bars of eighth notes in A minor over Am - F - C - G:
-  // square-wave lead, triangle bass, noise drums.
-  const MUSIC_BPM = 140;
-  const STEP_SEC = 60 / MUSIC_BPM / 2;          // one eighth note
+  // ---------- Background music (three original 8-bit songs, synthesized) ----------
   const _ = null;
-  const LEAD = [
+  const midiHz = n => 440 * Math.pow(2, (n - 69) / 12);
+  // How many steps a note lasts: it's held through the rests (nulls) after it
+  function holdLen(arr, i, max) {
+    let len = 1;
+    while (len < max && arr[(i + len) % arr.length] === null) len++;
+    return len;
+  }
+
+  // Song 1 "Arcade": 140 BPM eighth notes, A minor over Am - F - C - G.
+  // Square-wave lead, triangle bass bouncing in octaves, noise drums.
+  const ARCADE_LEAD = [
     76, _, 72, 69, 72, 76, 74, 72,   69, _, 72, 77, 76, _, 74, 72,
     72, _, 76, 79, 76, 72, 74, 76,   74, _, 71, 67, 71, 74, 72, 71,
     81, _, 79, 76, 79, _, 76, 72,    77, _, 76, 72, 69, _, 72, 74,
     76, 79, 76, 72, 79, _, 84, _,    83, _, 79, 74, 71, _, 74, _,
   ];
-  const BASS_ROOTS = [45, 41, 48, 43, 45, 41, 48, 43];   // A, F, C, G (one per bar)
-  const midiHz = n => 440 * Math.pow(2, (n - 69) / 12);
+  const ARCADE_ROOTS = [45, 41, 48, 43, 45, 41, 48, 43];   // A, F, C, G (one per bar)
 
-  let musicOn = true;
-  try { musicOn = localStorage.getItem('stickPlatformerMusic') !== 'off'; } catch (e) {}
-  let musicGain = null, musicTimer = null, musicStep = 0, nextStepTime = 0;
+  // Song 2 "Folk": a jig in 6/8, D major over D - G - D - A | D - G - A - D.
+  // Thin pulse-wave "whistle" lead, boom-chick triangle bass, hand-drum thumps.
+  const FOLK_LEAD = [
+    69, 66, 69, 74, 69, 66,   67, 71, 74, 71, 67, 71,
+    69, 66, 62, 66, 69, 74,   76, 74, 73, 71, 69, _,
+    74, 73, 74, 78, 74, 69,   71, 74, 79, 78, 76, 74,
+    76, 78, 76, 73, 69, 73,   74, _, _, 62, _, _,
+  ];
+  const FOLK_ROOTS = [50, 43, 50, 45, 50, 43, 45, 50];      // D, G, D, A, D, G, A, D
+  const FOLK_THIRD = [4, 4, 4, 4, 4, 4, 4, 4];              // all major chords
 
-  function tone(type, freq, t, dur, vol) {
+  // Song 3 "Metal": 160 BPM sixteenths in E minor. Distorted palm-muted
+  // power-chord chug, a lead on top, double-kick fills and crashes.
+  const METAL_RIFF_A = [40, 40, 40, 40, 40, 40, 43, 40, 40, 40, 40, 40, 46, 45, 43, _];
+  const METAL_RIFF_B = [40, 40, 40, 40, 40, 40, 43, 40, 40, 40, 40, 40, 47, 46, 45, 43];
+  const METAL_RIFF_C = [40, 40, 40, 40, 48, _, 48, 48, 47, _, 47, 47, 46, 45, 43, 41];
+  const METAL_RIFF = [].concat(METAL_RIFF_A, METAL_RIFF_B, METAL_RIFF_A, METAL_RIFF_C,
+                               METAL_RIFF_A, METAL_RIFF_B, METAL_RIFF_A, METAL_RIFF_C);
+  const METAL_LEAD = [
+    76, _, _, _, 74, _, 76, _, 79, _, _, _, 78, _, 74, _,
+    76, _, _, _, 71, _, 74, _, 76, _, _, _, 71, _, 67, _,
+    76, _, _, _, 74, _, 76, _, 79, _, 81, _, 82, _, 81, _,
+    79, _, 78, _, 76, _, 74, _, 71, _, 70, _, 71, _, _, _,
+  ];
+
+  const SONGS = [
+    { name: 'Arcade', stepSec: 60 / 140 / 2, length: 64, step(i, t, s) {
+        const bar = Math.floor(i / 8), pos = i % 8;
+        const n = ARCADE_LEAD[i];
+        if (n !== null) tone('square', midiHz(n), t, s * holdLen(ARCADE_LEAD, i, 2) * 0.9, 0.08);
+        const root = ARCADE_ROOTS[bar];
+        tone('triangle', midiHz(pos % 2 ? root + 12 : root), t, s * 0.85, 0.25);  // octave bounce
+        if (pos === 0 || pos === 4) drum('kick', t);
+        if (pos === 2 || pos === 6) drum('snare', t);
+        if (pos % 2) drum('hat', t);
+      } },
+    { name: 'Folk', stepSec: 60 / 116 / 3, length: 48, step(i, t, s) {
+        const bar = Math.floor(i / 6), pos = i % 6;
+        const n = FOLK_LEAD[i];
+        if (n !== null) tone('pulse', midiHz(n), t, s * holdLen(FOLK_LEAD, i, 3) * 0.85, 0.07);
+        const root = FOLK_ROOTS[bar];
+        if (pos === 0) tone('triangle', midiHz(root), t, s * 2.6, 0.28);          // boom
+        if (pos === 3) tone('triangle', midiHz(root + 7), t, s * 2.6, 0.22);      // ...chick (the fifth)
+        if (pos === 2 || pos === 5) {                                              // light strummed chord
+          tone('square', midiHz(root + 12 + FOLK_THIRD[bar]), t, s * 0.5, 0.025);
+          tone('square', midiHz(root + 19), t, s * 0.5, 0.025);
+        }
+        if (pos === 0) drum('tom', t, 1);
+        if (pos === 3) drum('tom', t, 0.6);
+        if (pos === 2 || pos === 5) drum('hat', t, 0.6);
+      } },
+    { name: 'Metal', stepSec: 60 / 160 / 4, length: 128, step(i, t, s) {
+        const bar = Math.floor(i / 16), pos = i % 16;
+        const r = METAL_RIFF[i];
+        if (r !== null) {                       // palm-muted power chord: root + fifth
+          tone('sawtooth', midiHz(r), t, s * 0.75, 0.11, guitarBus);
+          tone('sawtooth', midiHz(r + 7), t, s * 0.75, 0.08, guitarBus);
+        }
+        const li = i % METAL_LEAD.length;
+        const n = METAL_LEAD[li];
+        if (n !== null) tone('square', midiHz(n), t, s * holdLen(METAL_LEAD, li, 4) * 0.9, 0.06);
+        const doubleKick = bar === 3 || bar === 7;
+        if (doubleKick || pos % 2 === 0) drum('kick', t, doubleKick ? 0.8 : 1);
+        if (pos === 4 || pos === 12) drum('snare', t, 1.2);
+        if (pos === 0 && (bar === 0 || bar === 4)) drum('crash', t);
+        else if (pos % 4 === 2) drum('hat', t);
+      } },
+  ];
+
+  // 0 = off, 1-3 = song number. The music button cycles 1 -> 2 -> 3 -> off -> 1.
+  let musicMode = 1;
+  try {
+    const saved = localStorage.getItem('stickPlatformerMusic');
+    if (saved === 'off') musicMode = 0;
+    else if (saved === '2' || saved === '3') musicMode = +saved;
+  } catch (e) {}
+  let musicOut = null, musicGain = null, guitarBus = null;
+  let musicTimer = null, musicStep = 0, nextStepTime = 0;
+  let pulseWave = null;
+
+  // 25% duty pulse wave: thinner and reedier than a square, like a tin whistle
+  function getPulseWave() {
+    if (!pulseWave) {
+      const N = 32, real = new Float32Array(N), imag = new Float32Array(N);
+      for (let k = 1; k < N; k++) real[k] = (2 / (k * Math.PI)) * Math.sin(k * Math.PI * 0.25);
+      pulseWave = audioCtx.createPeriodicWave(real, imag);
+    }
+    return pulseWave;
+  }
+
+  function tone(type, freq, t, dur, vol, dest = musicGain) {
     const o = audioCtx.createOscillator();
-    o.type = type;
+    if (type === 'pulse') o.setPeriodicWave(getPulseWave());
+    else o.type = type;
     o.frequency.value = freq;
     const g = audioCtx.createGain();
     g.gain.setValueAtTime(vol, t);
     g.gain.setValueAtTime(vol, t + dur * 0.7);
     g.gain.linearRampToValueAtTime(0, t + dur);
-    o.connect(g).connect(musicGain);
+    o.connect(g).connect(dest);
     o.start(t);
     o.stop(t + dur + 0.02);
   }
 
-  function drum(kind, t) {
+  function drum(kind, t, level = 1) {
     const g = audioCtx.createGain();
     g.connect(musicGain);
-    if (kind === 'kick') {
+    if (kind === 'kick' || kind === 'tom') {
+      const tom = kind === 'tom';
       const o = audioCtx.createOscillator();
-      o.frequency.setValueAtTime(150, t);
-      o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
-      g.gain.setValueAtTime(0.55, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      o.frequency.setValueAtTime(tom ? 180 : 150, t);
+      o.frequency.exponentialRampToValueAtTime(tom ? 70 : 40, t + (tom ? 0.2 : 0.12));
+      const dur = tom ? 0.25 : 0.14;
+      g.gain.setValueAtTime((tom ? 0.45 : 0.55) * level, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + dur);
       o.connect(g);
-      o.start(t); o.stop(t + 0.15);
+      o.start(t); o.stop(t + dur + 0.01);
       return;
     }
     const src = audioCtx.createBufferSource();
     src.buffer = noiseBuf;
+    src.loop = true;
     const f = audioCtx.createBiquadFilter();
-    const snare = kind === 'snare';
-    f.type = snare ? 'bandpass' : 'highpass';
-    f.frequency.value = snare ? 1800 : 7000;
-    const dur = snare ? 0.12 : 0.04;
-    g.gain.setValueAtTime(snare ? 0.3 : 0.12, t);
-    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    const spec = {
+      snare: { type: 'bandpass', freq: 1800, dur: 0.12, vol: 0.3 },
+      hat:   { type: 'highpass', freq: 7000, dur: 0.04, vol: 0.12 },
+      crash: { type: 'highpass', freq: 4500, dur: 0.7,  vol: 0.2 },
+    }[kind];
+    f.type = spec.type;
+    f.frequency.value = spec.freq;
+    g.gain.setValueAtTime(spec.vol * level, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + spec.dur);
     src.connect(f).connect(g);
-    src.start(t); src.stop(t + dur + 0.01);
-  }
-
-  function scheduleStep(i, t) {
-    const bar = Math.floor(i / 8), pos = i % 8;
-    const n = LEAD[i];
-    if (n !== null) {
-      const len = LEAD[(i + 1) % LEAD.length] === null ? 2 : 1;   // a rest after = hold the note
-      tone('square', midiHz(n), t, STEP_SEC * len * 0.9, 0.08);
-    }
-    const root = BASS_ROOTS[bar];
-    tone('triangle', midiHz(pos % 2 ? root + 12 : root), t, STEP_SEC * 0.85, 0.25);  // octave bounce
-    if (pos === 0 || pos === 4) drum('kick', t);
-    if (pos === 2 || pos === 6) drum('snare', t);
-    if (pos % 2) drum('hat', t);
+    src.start(t); src.stop(t + spec.dur + 0.01);
   }
 
   // Look-ahead scheduler: queue notes slightly ahead so timing stays tight.
   function musicTick() {
-    if (!audioCtx || !musicOn) return;
+    if (!audioCtx || musicMode === 0) return;
+    const song = SONGS[musicMode - 1];
     const now = audioCtx.currentTime;
     if (nextStepTime < now) nextStepTime = now + 0.05;   // e.g. after the tab was in the background
     while (nextStepTime < now + 0.15) {
-      scheduleStep(musicStep, nextStepTime);
-      musicStep = (musicStep + 1) % LEAD.length;
-      nextStepTime += STEP_SEC;
+      song.step(musicStep, nextStepTime, song.stepSec);
+      musicStep = (musicStep + 1) % song.length;
+      nextStepTime += song.stepSec;
     }
   }
 
-  function startMusic() {
-    if (!audioCtx) return;
-    ensureNoise();
-    if (!musicGain) {
-      musicGain = audioCtx.createGain();
-      musicGain.connect(audioCtx.destination);
-    }
+  // Fade out whatever is playing (including notes already queued)
+  function fadeOutMusic() {
+    if (!musicGain) return;
     const t = audioCtx.currentTime;
-    musicGain.gain.cancelScheduledValues(t);
-    musicGain.gain.setValueAtTime(0.6, t);
+    const old = musicGain;
+    old.gain.cancelScheduledValues(t);
+    old.gain.setValueAtTime(old.gain.value, t);
+    old.gain.linearRampToValueAtTime(0, t + 0.05);
+    setTimeout(() => old.disconnect(), 400);
+    musicGain = null;
+  }
+
+  // (Re)start the current song from the top
+  function startMusic() {
+    if (!audioCtx || musicMode === 0) return;
+    ensureNoise();
+    if (!musicOut) {
+      musicOut = audioCtx.createGain();
+      musicOut.gain.value = 0.6;                 // overall music volume
+      musicOut.connect(audioCtx.destination);
+    }
+    fadeOutMusic();
+    musicGain = audioCtx.createGain();
+    musicGain.connect(musicOut);
+    // Distortion bus for the metal guitar
+    const shaper = audioCtx.createWaveShaper();
+    const curve = new Float32Array(1024);
+    for (let i = 0; i < curve.length; i++) {
+      const x = (i / (curve.length - 1)) * 2 - 1;
+      curve[i] = Math.tanh(x * 6);
+    }
+    shaper.curve = curve;
+    const tame = audioCtx.createBiquadFilter();
+    tame.type = 'lowpass';
+    tame.frequency.value = 2800;
+    shaper.connect(tame).connect(musicGain);
+    guitarBus = shaper;
+    musicStep = 0;
+    nextStepTime = audioCtx.currentTime + 0.06;
     if (!musicTimer) musicTimer = setInterval(musicTick, 25);
     musicTick();
   }
 
   function stopMusic() {
     if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
-    if (musicGain) {
-      const t = audioCtx.currentTime;
-      musicGain.gain.cancelScheduledValues(t);
-      musicGain.gain.setValueAtTime(musicGain.gain.value, t);
-      musicGain.gain.linearRampToValueAtTime(0, t + 0.05);   // silences notes already queued
-    }
+    fadeOutMusic();
   }
 
-  function toggleMusic() {
-    musicOn = !musicOn;
-    try { localStorage.setItem('stickPlatformerMusic', musicOn ? 'on' : 'off'); } catch (e) {}
-    if (musicOn) { unlockAudio(); startMusic(); } else stopMusic();
+  function cycleMusic() {
+    musicMode = musicMode === 3 ? 0 : musicMode + 1;
+    try { localStorage.setItem('stickPlatformerMusic', musicMode ? String(musicMode) : 'off'); } catch (e) {}
+    if (musicMode > 0) {
+      const wasRunning = !!musicTimer;
+      unlockAudio();                    // may start the song itself on the very first interaction
+      if (wasRunning || !musicGain) startMusic();
+    } else {
+      stopMusic();
+    }
   }
 
   // Music button in the top-right corner of the playfield
@@ -500,7 +615,7 @@
   ];
   canvas.addEventListener('click', e => {
     const pt = canvasPoint(e);
-    if (onMusicBtn(pt)) { toggleMusic(); return; }
+    if (onMusicBtn(pt)) { cycleMusic(); return; }
     unlockAudio();
     if (inRect(pt, RESET_BTN)) clickReset();
     const countBtn = COUNT_BTNS.find(b => inRect(pt, b));
@@ -1406,9 +1521,18 @@
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
     roundRect(b.x, b.y, b.w, b.h, 8);
     ctx.fill();
-    // two beamed eighth notes
-    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
-    ctx.fillStyle = ctx.strokeStyle = musicOn ? '#fff' : 'rgba(255,255,255,0.45)';
+    const on = musicMode > 0;
+    // song number on the right
+    if (on) {
+      ctx.fillStyle = '#ffd400';
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(String(musicMode), b.x + b.w - 10, b.y + b.h / 2 + 5);
+    }
+    // two beamed eighth notes (shifted left to make room for the number)
+    ctx.translate(b.x + b.w / 2 - (on ? 5 : 0), b.y + b.h / 2);
+    ctx.scale(0.85, 0.85);
+    ctx.fillStyle = ctx.strokeStyle = on ? '#fff' : 'rgba(255,255,255,0.45)';
     ctx.lineWidth = 2;
     for (const nx of [-6, 6]) {
       ctx.beginPath();
@@ -1422,7 +1546,7 @@
     ctx.beginPath();
     ctx.moveTo(-6, -8); ctx.lineTo(6, -8);
     ctx.stroke();
-    if (!musicOn) {                      // red slash when muted
+    if (!on) {                           // red slash when muted
       ctx.strokeStyle = '#ff5a4a';
       ctx.lineWidth = 3;
       ctx.lineCap = 'round';
@@ -1432,9 +1556,9 @@
     }
     ctx.restore();
     ctx.font = '10px system-ui, sans-serif';
-    ctx.textAlign = 'center';
+    ctx.textAlign = 'right';
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillText('M', b.x + b.w / 2, b.y + b.h + 11);
+    ctx.fillText(`M · ${on ? SONGS[musicMode - 1].name : 'Off'}`, b.x + b.w, b.y + b.h + 11);
   }
 
   // 2 / 3 player radio buttons
