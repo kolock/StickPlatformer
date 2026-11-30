@@ -1,0 +1,1081 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stick Platformer</title>
+<style>
+  html, body {
+    margin: 0; height: 100%;
+    background: #111418;
+    display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, sans-serif;
+    overflow: hidden;
+  }
+  canvas {
+    /* fixed 16:9 playfield, scaled to fit the window */
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
+    background: #87b8e0;
+    box-shadow: 0 0 40px rgba(0,0,0,.5);
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const rand = (a, b) => a + Math.random() * (b - a);
+
+  // ---------- Physics constants (per 1/60 s step) ----------
+  const GRAVITY = 0.6;
+  const MAX_FALL = 14;
+  const RUN_ACCEL = 0.9;
+  const AIR_ACCEL = 0.6;
+  const MAX_RUN = 5;
+  const FRICTION = 0.78;
+  const JUMP_V = -12.5;
+  const COYOTE_FRAMES = 6;    // can still jump briefly after walking off an edge
+  const JUMP_BUFFER = 6;      // jump pressed slightly before landing still counts
+  const STAND_H = 58;
+  const CROUCH_H = 36;
+  const BUMP_STUN = 12;       // frames of reduced control after a bump
+  const DOWN_FRAMES = 50;     // frames spent lying on the ground after tripping / being shot
+  const CLIMB_SPEED = 3;
+  const BULLET_SPEED = 12;
+  const GUN_SHOTS = 3;
+  const MAX_FALLS = 5;
+
+  // ---------- Level (random each match; the field never scrolls) ----------
+  // All platforms are one-way: jump up through them, land on top,
+  // crouch + jump to drop down through them. There is no ground:
+  // anything below the lowest platform is the pit.
+  // platforms[0] / platforms[1] are the P1 / P2 start platforms.
+  // Ladders connect platforms that are too far apart vertically to jump between.
+  let platforms = [];
+  let ladders = [];
+  let lowestTop = 0;            // falling below this means you can't land anymore
+  const SPAWN_Y = 470;
+  const PLAT_H = 14;
+  const MAX_JUMP_RISE = 110;    // conservative: real jump is ~130px
+
+  function buildCandidate() {
+    const plats = [];
+    const lw = rand(130, 180), rw = rand(130, 180);
+    plats.push({ x: rand(15, 70), y: SPAWN_Y, w: lw, h: PLAT_H });             // P1 start
+    plats.push({ x: W - rand(15, 70) - rw, y: SPAWN_Y, w: rw, h: PLAT_H });    // P2 start
+    if (Math.random() < 0.5) {                                                  // optional low middle platform
+      const w = rand(90, 150);
+      plats.push({ x: W / 2 - w / 2 + rand(-60, 60), y: SPAWN_Y - rand(0, 30), w, h: PLAT_H });
+    }
+    // Rows of 2-4 platforms climbing toward the top. Some row gaps are too tall
+    // to jump; those get ladders.
+    let y = SPAWN_Y;
+    for (;;) {
+      y -= Math.random() < 0.35 ? rand(135, 170) : rand(78, 100);
+      if (y < 90) break;
+      const n = 2 + Math.floor(Math.random() * 3);
+      const slot = W / n;
+      for (let i = 0; i < n; i++) {
+        if (Math.random() < 0.15) continue;   // leave the odd gap
+        const w = rand(90, Math.min(180, slot - 30));
+        const x = i * slot + rand(10, slot - w - 10);
+        plats.push({ x, y: y + rand(-8, 8), w, h: PLAT_H });
+      }
+    }
+    for (const p of plats) { p.x = Math.round(p.x); p.y = Math.round(p.y); p.w = Math.round(p.w); }
+    return plats;
+  }
+
+  // Can a player get from platform a to platform b by running / jumping / dropping?
+  function canJump(a, b) {
+    const gap = Math.max(0, Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w));
+    const rise = a.y - b.y;                  // > 0 means b is higher
+    if (rise > MAX_JUMP_RISE) return false;
+    if (rise > 0) return gap <= 150 - rise;
+    return gap <= 200;                       // dropping down
+  }
+
+  function reachFrom(plats, lads, start) {
+    const seen = new Set([start]);
+    const queue = [start];
+    while (queue.length) {
+      const a = queue.shift();
+      for (const b of plats) {
+        if (seen.has(b)) continue;
+        const viaLadder = lads.some(l => (l.lower === a && l.upper === b) || (l.upper === a && l.lower === b));
+        if (viaLadder || canJump(a, b)) { seen.add(b); queue.push(b); }
+      }
+    }
+    return seen;
+  }
+
+  // Horizontal span shared by two platforms (null if under 50px).
+  function sharedSpan(a, b) {
+    const lo = Math.max(a.x, b.x), hi = Math.min(a.x + a.w, b.x + b.w);
+    return hi - lo >= 50 ? { lo, hi } : null;
+  }
+
+  function ladderClashes(lads, x, top, bottom) {
+    return lads.some(l => Math.abs(l.x - x) < 40 && top < l.bottom && bottom > l.top);
+  }
+
+  function makeLadder(lower, upper, span) {
+    return { x: Math.round(rand(span.lo + 20, span.hi - 20)), top: upper.y, bottom: lower.y, lower, upper };
+  }
+
+  // Add ladders until every platform is reachable from both start platforms.
+  function addLadders(plats) {
+    const lads = [];
+    for (let i = 0; i < 10; i++) {
+      const r0 = reachFrom(plats, lads, plats[0]);
+      const r1 = reachFrom(plats, lads, plats[1]);
+      const both = plats.filter(p => r0.has(p) && r1.has(p));
+      if (both.length === plats.length) break;
+      // Connect the closest unreachable platform above a reachable one
+      let best = null;
+      for (const a of both) {
+        for (const b of plats) {
+          if (both.includes(b)) continue;
+          const rise = a.y - b.y;
+          const span = rise > 0 && sharedSpan(a, b);
+          if (span && (!best || rise < best.rise)) best = { a, b, rise, span };
+        }
+      }
+      if (!best) return null;
+      lads.push(makeLadder(best.a, best.b, best.span));
+    }
+    const r0 = reachFrom(plats, lads, plats[0]), r1 = reachFrom(plats, lads, plats[1]);
+    if (r0.size !== plats.length || r1.size !== plats.length) return null;
+
+    // A few extra ladders across other too-tall gaps, at random
+    const pairs = [];
+    for (const a of plats) for (const b of plats) {
+      const rise = a.y - b.y;
+      const span = rise > MAX_JUMP_RISE && rise < 200 && sharedSpan(a, b);
+      if (span) pairs.push({ a, b, span });
+    }
+    pairs.sort(() => Math.random() - 0.5);
+    for (const { a, b, span } of pairs) {
+      if (lads.length >= 5) break;
+      if (Math.random() > 0.4) continue;
+      const l = makeLadder(a, b, span);
+      // skip if another platform would cut across the ladder
+      const crossed = plats.some(c => c !== a && c !== b && c.y > l.top && c.y < l.bottom && l.x > c.x - 12 && l.x < c.x + c.w + 12);
+      if (!crossed && !ladderClashes(lads, l.x, l.top, l.bottom)) lads.push(l);
+    }
+    return lads;
+  }
+
+  function generateLevel() {
+    for (let tries = 0; tries < 500; tries++) {
+      const plats = buildCandidate();
+      const lads = addLadders(plats);
+      if (lads) return { plats, lads };
+    }
+    // Fallback: a known-good layout (all jumpable, no ladders needed)
+    return { lads: [], plats: [
+      { x: 40, y: 470, w: 170, h: PLAT_H }, { x: 750, y: 470, w: 170, h: PLAT_H },
+      { x: 385, y: 420, w: 190, h: PLAT_H }, { x: 170, y: 350, w: 160, h: PLAT_H },
+      { x: 630, y: 350, w: 160, h: PLAT_H }, { x: 400, y: 285, w: 160, h: PLAT_H },
+      { x: 40, y: 230, w: 150, h: PLAT_H },  { x: 770, y: 230, w: 150, h: PLAT_H },
+      { x: 220, y: 160, w: 130, h: PLAT_H }, { x: 610, y: 160, w: 130, h: PLAT_H },
+      { x: 405, y: 95, w: 150, h: PLAT_H },
+    ] };
+  }
+
+  function newLevel() {
+    const lvl = generateLevel();
+    platforms = lvl.plats;
+    ladders = lvl.lads;
+    lowestTop = Math.max(...platforms.map(p => p.y));
+    players[0].spawnPlat = platforms[0];
+    players[1].spawnPlat = platforms[1];
+    players.forEach(respawn);
+    bubbles = [];
+    bullets = [];
+    particles = [];
+    bubbleTimer = 180;
+  }
+
+  // ---------- Input ----------
+  const keys = new Set();
+  const GAME_KEYS = ['ArrowDown','ArrowLeft','ArrowRight',
+                     'KeyA','KeyS','KeyD','ControlLeft','ControlRight',
+                     'ShiftLeft','ShiftRight','Space'];
+  addEventListener('keydown', e => {
+    // Block browser shortcuts like Ctrl+D (bookmark), Ctrl+S (save), Ctrl+A.
+    if (GAME_KEYS.includes(e.code) || e.ctrlKey) e.preventDefault();
+    keys.add(e.code);
+    unlockAudio();   // browsers only allow sound after a key press
+    if (e.code === 'Enter' && winner) restartMatch();
+  });
+  addEventListener('keyup', e => keys.delete(e.code));
+  addEventListener('blur', () => keys.clear());
+  // Ctrl+W can't be blocked by a page; this asks before the tab closes instead.
+  addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; });
+
+  // ---------- Sound ----------
+  // sounds/Wilhelm_Scream.ogg — Wikimedia Commons, CC0 (public domain dedication):
+  // https://commons.wikimedia.org/wiki/File:Wilhelm_Scream.ogg
+  // If the file can't load or play (e.g. a browser without Ogg support),
+  // a scream is synthesized instead (sawtooth voice through "aah" vowel formants).
+  let audioCtx = null;
+  function unlockAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  }
+  const screamFile = new Audio('sounds/Wilhelm_Scream.ogg');
+  let screamFileOk = false;
+  screamFile.preload = 'auto';
+  screamFile.addEventListener('canplaythrough', () => { screamFileOk = true; });
+
+  function playScream() {
+    if (screamFileOk) {
+      const s = screamFile.cloneNode();
+      s.play().catch(() => synthScream());
+    } else {
+      synthScream();
+    }
+  }
+
+  function synthScream() {
+    if (!audioCtx) return;
+    const t0 = audioCtx.currentTime;
+    const end = t0 + 1.3;
+    const voice = audioCtx.createOscillator();
+    voice.type = 'sawtooth';
+    const f = voice.frequency;
+    f.setValueAtTime(420, t0);
+    f.exponentialRampToValueAtTime(950, t0 + 0.08);
+    f.exponentialRampToValueAtTime(760, t0 + 0.32);
+    f.setValueAtTime(880, t0 + 0.42);
+    f.exponentialRampToValueAtTime(990, t0 + 0.52);
+    f.exponentialRampToValueAtTime(320, t0 + 1.2);
+    const vib = audioCtx.createOscillator();
+    vib.frequency.value = 7;
+    const vibDepth = audioCtx.createGain();
+    vibDepth.gain.value = 28;
+    vib.connect(vibDepth).connect(f);
+    const amp = audioCtx.createGain();
+    const g = amp.gain;
+    g.setValueAtTime(0, t0);
+    g.linearRampToValueAtTime(0.9, t0 + 0.04);
+    g.setValueAtTime(0.9, t0 + 0.3);
+    g.linearRampToValueAtTime(0.1, t0 + 0.38);
+    g.linearRampToValueAtTime(1.0, t0 + 0.46);
+    g.setValueAtTime(0.9, t0 + 0.9);
+    g.exponentialRampToValueAtTime(0.001, end);
+    for (const [freq, q, level] of [[800, 5, 1.6], [1250, 7, 1.0], [2600, 9, 0.5]]) {
+      const bp = audioCtx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = freq;
+      bp.Q.value = q;
+      const lv = audioCtx.createGain();
+      lv.gain.value = level;
+      voice.connect(bp).connect(lv).connect(amp);
+    }
+    amp.connect(audioCtx.destination);
+    voice.start(t0); vib.start(t0);
+    voice.stop(end); vib.stop(end);
+  }
+
+  let noiseBuf = null;
+  function playBang() {
+    if (!audioCtx) return;
+    if (!noiseBuf) {
+      const len = Math.floor(audioCtx.sampleRate * 0.3);
+      noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    }
+    const t = audioCtx.currentTime;
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBuf;
+    const lp = audioCtx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(4000, t);
+    lp.frequency.exponentialRampToValueAtTime(300, t + 0.15);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.7, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
+    src.connect(lp).connect(g).connect(audioCtx.destination);
+    src.start(t);
+    src.stop(t + 0.25);
+  }
+
+  function playPop() {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(500, t);
+    o.frequency.exponentialRampToValueAtTime(1400, t + 0.08);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.35, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t);
+    o.stop(t + 0.15);
+  }
+
+  // ---------- Match / score ----------
+  let winner = null;   // set to the winning player when someone reaches 5 falls
+
+  function onFall(p) {
+    p.falls++;
+    playScream();
+    if (p.falls >= MAX_FALLS && !winner) {
+      winner = players.find(o => o !== p);
+      keys.clear();
+    }
+  }
+
+  function restartMatch() {
+    winner = null;
+    for (const p of players) p.falls = 0;
+    newLevel();
+  }
+
+  // ---------- Players ----------
+  function makePlayer(name, color, controls, facing) {
+    return {
+      name, color, controls, spawnPlat: null, spawnFacing: facing, facing,
+      w: 22, h: STAND_H,
+      x: 0, y: 0, vx: 0, vy: 0, prevBottom: 0,
+      onGround: false, coyote: 0, jumpBuf: 0,
+      jumpHeld: false, downHeld: false, useHeld: false,
+      dropTimer: 0, anim: 0,
+      crouch: false, stun: 0,
+      climbing: null, climbAnim: 0,
+      state: 'normal',          // 'normal' | 'tumble' | 'down'
+      angle: 0, fallDir: 1, downTimer: 0,
+      falls: 0, falling: false,
+      ammo: 0,
+    };
+  }
+  function respawn(p) {
+    p.crouch = false;
+    p.h = STAND_H;
+    p.x = p.spawnPlat.x + p.spawnPlat.w / 2 - p.w / 2;
+    p.y = p.spawnPlat.y - p.h;
+    p.vx = p.vy = 0;
+    p.onGround = true;
+    p.state = 'normal';
+    p.stun = 0;
+    p.angle = 0;
+    p.facing = p.spawnFacing;
+    p.falling = false;
+    p.climbing = null;
+    p.ammo = 0;               // falling in loses your gun
+  }
+
+  const players = [
+    makePlayer('P1', '#1e5fd8',
+      { left: 'KeyA', right: 'KeyD', down: 'KeyS', jump: 'ControlLeft', use: 'ShiftLeft' }, 1),
+    makePlayer('P2', '#d8341e',
+      { left: 'ArrowLeft', right: 'ArrowRight', down: 'ArrowDown', jump: 'ControlRight', use: 'ShiftRight' }, -1),
+  ];
+
+  // Power-ups, shots and effects
+  let bubbles = [];
+  let bullets = [];
+  let particles = [];
+  let bubbleTimer = 180;
+
+  newLevel();
+
+  const centerX = p => p.x + p.w / 2;
+  const overlapX = (a, b) => a.x + a.w > b.x && a.x < b.x + b.w;
+  const overlapY = (a, b) => a.y + a.h > b.y && a.y < b.y + b.h;
+
+  function setCrouch(p, on) {
+    if (p.crouch === on) return;
+    const bottom = p.y + p.h;   // keep feet planted
+    p.crouch = on;
+    p.h = on ? CROUCH_H : STAND_H;
+    p.y = bottom - p.h;
+  }
+
+  function platformUnder(p) {
+    return platforms.find(pl => overlapX(p, pl) && Math.abs(p.y + p.h - pl.y) < 1);
+  }
+
+  // mode 'grab': anywhere along the ladder (from its bottom up); 'top': standing on its top
+  function ladderAt(p, mode) {
+    const cx = centerX(p), bottom = p.y + p.h;
+    return ladders.find(l => Math.abs(cx - l.x) < 14 &&
+      (mode === 'top' ? Math.abs(bottom - l.top) < 2
+                      : bottom > l.top + 4 && bottom <= l.bottom + 2));
+  }
+
+  function startClimb(p, l) {
+    setCrouch(p, false);
+    p.climbing = l;
+    p.vx = p.vy = 0;
+    p.onGround = false;
+    p.x = l.x - p.w / 2;
+  }
+
+  function climb(p, left, right, up, down) {
+    const l = p.climbing;
+    p.vx = p.vy = 0;
+    p.x = l.x - p.w / 2;
+    const dir = (right ? 1 : 0) - (left ? 1 : 0);
+    if (dir !== 0) {                // step off sideways
+      p.climbing = null;
+      p.facing = dir;
+      p.vx = dir * 3;
+      return;
+    }
+    if (up && !down) {
+      p.y -= CLIMB_SPEED;
+      p.climbAnim += 0.25;
+      if (p.y + p.h <= l.top) { p.y = l.top - p.h; p.climbing = null; p.onGround = true; }
+    } else if (down) {
+      p.y += CLIMB_SPEED;
+      p.climbAnim += 0.25;
+      if (p.y + p.h >= l.bottom) { p.y = l.bottom - p.h; p.climbing = null; p.onGround = true; }
+    }
+  }
+
+  function fire(p) {
+    if (p.ammo <= 0 || p.climbing) return;
+    const foot = p.y + p.h;
+    // Standing shots fly at chest height, above a crouching player's head.
+    const y = p.crouch ? foot - 20 : foot - 40;
+    const x = centerX(p) + p.facing * 8;
+    bullets.push({ x, y, vx: p.facing * BULLET_SPEED, owner: p, traveled: 0 });
+    p.ammo--;
+    playBang();
+    for (let i = 0; i < 6; i++) {
+      particles.push({ x: x + p.facing * 18, y, vx: p.facing * rand(1, 3), vy: rand(-1, 1),
+                       life: 12, max: 12, size: 3, color: '#ffcf40' });
+    }
+  }
+
+  function update(p) {
+    const c = p.controls;
+    const on = code => !winner && keys.has(code);   // controls freeze after the match ends
+    const left = on(c.left), right = on(c.right);
+    const jump = on(c.jump), down = on(c.down), use = on(c.use);
+    const jumpPressed = jump && !p.jumpHeld;
+    const downPressed = down && !p.downHeld;
+    const usePressed = use && !p.useHeld;
+    p.jumpHeld = jump; p.downHeld = down; p.useHeld = use;
+
+    p.prevBottom = p.y + p.h;
+
+    if (p.state === 'normal' && p.climbing) {
+      // (getting off the ladder takes effect next frame, so the landing check
+      // sees the player already standing on the platform)
+      climb(p, left, right, jump, down);
+      afterMove(p);
+      return;
+    }
+
+    if (p.state === 'normal' && !p.climbing) {
+      // Ladders: jump key grabs and climbs, down at the top climbs down
+      const grab = jumpPressed ? ladderAt(p, 'grab') : null;
+      const descend = !grab && downPressed && p.onGround ? ladderAt(p, 'top') : null;
+      if (grab || descend) {
+        startClimb(p, grab || descend);
+        afterMove(p);
+        return;
+      }
+
+      // Crouch (only while standing on something)
+      setCrouch(p, down && p.onGround);
+
+      const input = (right ? 1 : 0) - (left ? 1 : 0);
+      if (input !== 0 && p.stun === 0) p.facing = input;
+      const dir = (p.crouch || p.stun > 0) ? 0 : input;
+
+      // Horizontal movement
+      if (dir !== 0) {
+        p.vx += dir * (p.onGround ? RUN_ACCEL : AIR_ACCEL);
+      } else if (p.onGround) {
+        p.vx *= p.stun > 0 ? 0.9 : FRICTION;
+        if (Math.abs(p.vx) < 0.05) p.vx = 0;
+      } else {
+        p.vx *= 0.97;
+      }
+      const maxSpeed = p.stun > 0 ? 12 : MAX_RUN;
+      p.vx = Math.max(-maxSpeed, Math.min(maxSpeed, p.vx));
+      if (p.stun > 0) p.stun--;
+
+      // Jump (with coyote time, buffering and variable height)
+      if (jumpPressed) p.jumpBuf = JUMP_BUFFER;
+      if (p.onGround) p.coyote = COYOTE_FRAMES;
+      if (p.jumpBuf > 0 && p.coyote > 0 && p.stun === 0) {
+        if (p.crouch && platformUnder(p)) {
+          p.dropTimer = 12;       // crouch + jump = drop through
+        } else {
+          p.vy = JUMP_V;
+        }
+        setCrouch(p, false);
+        p.jumpBuf = 0;
+        p.coyote = 0;
+        p.onGround = false;
+      }
+      if (!jump && p.vy < -4) p.vy = -4; // release early = shorter hop
+      if (p.jumpBuf > 0) p.jumpBuf--;
+      if (p.coyote > 0) p.coyote--;
+
+      if (usePressed) fire(p);
+    } else if (p.state === 'tumble') {
+      p.angle += 0.3 * p.fallDir;
+    } else if (p.state === 'down') {
+      p.vx *= 0.8;
+      if (--p.downTimer <= 0) { p.state = 'normal'; p.angle = 0; p.stun = 0; }
+    }
+    if (p.dropTimer > 0) p.dropTimer--;
+
+    p.x += p.vx;
+    clampToScreen(p);
+
+    // Move Y and land on platforms
+    p.vy = Math.min(MAX_FALL, p.vy + GRAVITY);
+    p.y += p.vy;
+    p.onGround = false;
+    if (p.vy >= 0) {
+      for (const pl of platforms) {
+        if (p.dropTimer > 0) continue;
+        if (overlapX(p, pl) && p.prevBottom <= pl.y + 0.01 && p.y + p.h >= pl.y) {
+          p.y = pl.y - p.h;
+          p.vy = 0;
+          p.onGround = true;
+          break;
+        }
+      }
+    }
+
+    // A tripped / shot player hits the ground and lies there for a moment
+    if (p.state === 'tumble' && p.onGround) {
+      p.state = 'down';
+      p.downTimer = DOWN_FRAMES;
+      p.vx *= 0.3;
+    }
+    afterMove(p);
+  }
+
+  function afterMove(p) {
+    // Head dropped below the lowest platform = nothing left to land on: scream and count it
+    if (!p.falling && p.y > lowestTop) {
+      p.falling = true;
+      onFall(p);
+    }
+    // Fell off the bottom -> back to your start platform
+    if (p.y > H + 150) respawn(p);
+
+    // Running animation phase
+    if (p.onGround && Math.abs(p.vx) > 0.3) p.anim += Math.abs(p.vx) * 0.07;
+    else if (p.onGround) p.anim = 0;
+  }
+
+  function clampToScreen(p) {
+    if (p.x < 0) { p.x = 0; if (p.vx < 0) p.vx = 0; }
+    if (p.x + p.w > W) { p.x = W - p.w; if (p.vx > 0) p.vx = 0; }
+  }
+
+  // Push two overlapping players apart horizontally. dir > 0 means a is left of b.
+  function separate(a, b, dir) {
+    const amount = () => dir > 0 ? (a.x + a.w) - b.x : (b.x + b.w) - a.x;
+    const ov = amount();
+    a.x -= dir * ov / 2;
+    b.x += dir * ov / 2;
+    clampToScreen(a);
+    clampToScreen(b);
+    const rest = amount();             // one of them was pinned against the wall
+    if (rest > 0) {
+      const aPinned = a.x <= 0 || a.x + a.w >= W;
+      if (aPinned) b.x += dir * rest; else a.x -= dir * rest;
+    }
+  }
+
+  // Knock a player head over heels. They land, lie down briefly, then get up.
+  function knockOver(p, dir, vx, vy) {
+    p.state = 'tumble';
+    p.fallDir = dir;
+    p.vx = dir * vx;
+    p.vy = vy;
+    p.onGround = false;
+    p.angle = 0;
+    p.climbing = null;
+    setCrouch(p, false);
+  }
+
+  function resolvePlayers(a, b) {
+    // Tumbling or knocked-down players pass through everyone
+    if (a.state !== 'normal' || b.state !== 'normal') return;
+    if (!overlapX(a, b) || !overlapY(a, b)) return;
+
+    // Landing on someone's head: stand on them like a platform
+    for (const [top, bot] of [[a, b], [b, a]]) {
+      const botPrevTop = bot.prevBottom - bot.h;
+      if (top.vy >= 0 && top.prevBottom <= botPrevTop + 2) {
+        top.y = bot.y - top.h;
+        top.vy = 0;
+        top.onGround = true;
+        return;
+      }
+    }
+
+    let dir = Math.sign(centerX(b) - centerX(a)) || Math.sign(a.vx - b.vx) || 1;
+
+    if (a.crouch && b.crouch) {         // two crouchers just nudge apart
+      separate(a, b, dir);
+      a.vx = b.vx = 0;
+      return;
+    }
+    if (a.crouch || b.crouch) {         // crouched player can't be bumped: the other trips over
+      const croucher = a.crouch ? a : b;
+      const other = a.crouch ? b : a;
+      croucher.vx = 0;
+      knockOver(other, Math.sign(centerX(croucher) - centerX(other)) || other.facing, 5, -8);
+      return;
+    }
+
+    // Normal bump: shove both apart, harder the faster they collided
+    separate(a, b, dir);
+    const closing = Math.max(0, (a.vx - b.vx) * dir);
+    const k = 3 + closing * 0.7;
+    a.vx = -dir * k;
+    b.vx = dir * k;
+    for (const p of [a, b]) {
+      p.climbing = null;
+      p.stun = BUMP_STUN;
+      if (p.onGround) { p.vy = -3; p.onGround = false; }
+    }
+  }
+
+  // ---------- Shots ----------
+  function updateBullets() {
+    for (const b of bullets) {
+      const x0 = b.x;
+      b.x += b.vx;
+      b.traveled += Math.abs(b.vx);
+      const lo = Math.min(x0, b.x), hi = Math.max(x0, b.x);
+      for (const t of players) {
+        if (t === b.owner || t.state !== 'normal') continue;
+        // Crouched players are short enough for a standing shot to pass over them
+        if (hi >= t.x && lo <= t.x + t.w && b.y >= t.y && b.y <= t.y + t.h) {
+          const dir = Math.sign(b.vx);
+          knockOver(t, dir, 9, -6);
+          b.dead = true;
+          for (let i = 0; i < 10; i++) {
+            particles.push({ x: centerX(t), y: b.y, vx: dir * rand(0.5, 3), vy: rand(-2.5, 1),
+                             life: 20, max: 20, size: 3, color: t.color });
+          }
+          break;
+        }
+      }
+      if (b.x < -20 || b.x > W + 20) b.dead = true;
+    }
+    bullets = bullets.filter(b => !b.dead);
+  }
+
+  // ---------- Power-up bubbles ----------
+  function spawnBubble() {
+    const r = 20;
+    const side = Math.floor(Math.random() * 4);
+    const along = rand(1.2, 2.2), across = rand(-1.5, 1.5);
+    let b;
+    if (side === 0) b = { x: -r,    y: rand(60, H - 120), vx: along,  vy: across };
+    if (side === 1) b = { x: W + r, y: rand(60, H - 120), vx: -along, vy: across };
+    if (side === 2) b = { x: rand(60, W - 60), y: -r,     vx: across, vy: along };
+    if (side === 3) b = { x: rand(60, W - 60), y: H + r,  vx: across, vy: -along };
+    if (Math.abs(b.vx) < 0.5) b.vx = 0.5 * (Math.random() < 0.5 ? -1 : 1);
+    if (Math.abs(b.vy) < 0.5) b.vy = 0.5 * (Math.random() < 0.5 ? -1 : 1);
+    b.r = r;
+    b.inside = false;
+    b.t = rand(0, 10);
+    bubbles.push(b);
+  }
+
+  function circleHitsRect(c, p) {
+    const nx = Math.max(p.x, Math.min(c.x, p.x + p.w));
+    const ny = Math.max(p.y, Math.min(c.y, p.y + p.h));
+    return (c.x - nx) ** 2 + (c.y - ny) ** 2 <= c.r * c.r;
+  }
+
+  function updateBubbles() {
+    if (!winner && --bubbleTimer <= 0) {
+      if (bubbles.length < 2) spawnBubble();
+      bubbleTimer = Math.round(rand(300, 600));   // every 5-10 seconds
+    }
+    for (const b of bubbles) {
+      b.t += 0.05;
+      b.x += b.vx;
+      b.y += b.vy + Math.sin(b.t) * 0.4;
+      if (!b.inside) {
+        // drift in from off screen, then start bouncing
+        if (b.x > b.r && b.x < W - b.r && b.y > b.r && b.y < H - b.r) b.inside = true;
+      } else {
+        if (b.x < b.r)     { b.x = b.r;     b.vx = Math.abs(b.vx); }
+        if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx); }
+        if (b.y < b.r)     { b.y = b.r;     b.vy = Math.abs(b.vy); }
+        if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
+      }
+      for (const p of players) {
+        if (p.state !== 'normal' || !circleHitsRect(b, p)) continue;
+        p.ammo = GUN_SHOTS;
+        b.dead = true;
+        playPop();
+        for (let i = 0; i < 14; i++) {
+          const a = (i / 14) * Math.PI * 2;
+          particles.push({ x: b.x + Math.cos(a) * b.r, y: b.y + Math.sin(a) * b.r,
+                           vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
+                           life: 18, max: 18, size: 2.5, color: '#e0f4ff' });
+        }
+        break;
+      }
+    }
+    bubbles = bubbles.filter(b => !b.dead);
+  }
+
+  function updateParticles() {
+    for (const q of particles) {
+      q.x += q.vx;
+      q.y += q.vy;
+      q.vy += 0.08;
+      q.life--;
+    }
+    particles = particles.filter(q => q.life > 0);
+  }
+
+  // ---------- Drawing ----------
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function drawBackground() {
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#6fa8dc');
+    g.addColorStop(1, '#cfe6f5');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(80,130,110,0.35)';
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    for (let x = 0; x <= W; x += 20) ctx.lineTo(x, 420 + Math.sin(x / 90) * 30 + Math.sin(x / 37) * 10);
+    ctx.lineTo(W, H);
+    ctx.fill();
+  }
+
+  function drawLadders() {
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (const l of ladders) {
+      ctx.strokeStyle = '#8b5a2b';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(l.x - 10, l.top - 6); ctx.lineTo(l.x - 10, l.bottom);
+      ctx.moveTo(l.x + 10, l.top - 6); ctx.lineTo(l.x + 10, l.bottom);
+      ctx.stroke();
+      ctx.strokeStyle = '#a8703a';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (let y = l.bottom - 8; y > l.top - 4; y -= 13) {
+        ctx.moveTo(l.x - 10, y); ctx.lineTo(l.x + 10, y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawPlatforms() {
+    for (const pl of platforms) {
+      ctx.fillStyle = '#5d4632';
+      roundRect(pl.x, pl.y, pl.w, pl.h, 5);
+      ctx.fill();
+      ctx.fillStyle = '#66bb6a';
+      roundRect(pl.x, pl.y, pl.w, 6, 3);
+      ctx.fill();
+    }
+  }
+
+  // Small pistol; (x, y) is the grip/hand, pointing in direction f.
+  function drawGun(x, y, f, scale = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(f * scale, scale);
+    ctx.fillStyle = '#2b2b2b';
+    ctx.fillRect(-2, -4, 15, 5);     // barrel / slide
+    ctx.fillRect(-2, -1, 5, 8);      // grip
+    ctx.fillStyle = '#555';
+    ctx.fillRect(10, -4, 3, 2);      // sight
+    ctx.restore();
+  }
+
+  // Draws the stick figure with its feet at (0,0), body pointing up (negative y).
+  function drawFigure(p, pose) {
+    const f = p.facing;
+    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb';
+    const seg = (pts) => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0], pts[1]);
+      for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+      ctx.stroke();
+    };
+    const head = (x, y) => {
+      ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x + f * 4, y - 1, 1.8, 0, Math.PI * 2); ctx.fill();
+    };
+
+    if (pose === 'crouch') {
+      head(f * 5, -27);
+      seg([f * 3, -18, -f * 3, -8]);                  // body
+      seg([-f * 3, -8, f * 7, -14, f * 6, 0]);        // front leg
+      seg([-f * 3, -8, f * 1, -9, -f * 6, 0]);        // back leg
+      seg([f * 3, -16, f * 9, -8]);                   // back arm on knee
+      if (armed) { seg([f * 3, -16, f * 14, -20]); drawGun(f * 14, -20, f); }
+      else seg([f * 3, -16, f * 11, -11]);
+      return;
+    }
+
+    const neckY = -39, hipY = -22;
+
+    if (pose === 'climb') {
+      const s = Math.sin(p.climbAnim);
+      head(0, -49);
+      seg([0, neckY, 0, hipY]);
+      seg([0, neckY + 4, -10, -60 + s * 6]);          // arms reaching up the rungs
+      seg([0, neckY + 4, 10, -60 - s * 6]);
+      seg([0, hipY, -8, -10 + s * 5, -8, s * 4]);     // legs stepping
+      seg([0, hipY, 8, -10 - s * 5, 8, -s * 4]);
+      return;
+    }
+
+    head(0, -49);
+    seg([0, neckY, 0, hipY]);
+
+    let legA, legB, armA, armB;
+    if (pose === 'air') {
+      const rising = p.vy < 0;
+      legA = [f * 10, rising ? -10 : -4];
+      legB = [-f * 7, rising ? -2 : -8];
+      armA = [f * 12, neckY + (rising ? -8 : 2)];
+      armB = [-f * 12, neckY + (rising ? -4 : 6)];
+    } else if (pose === 'lying') {
+      legA = [-7, 0]; legB = [7, 0];
+      armA = [-12, neckY + 6]; armB = [12, neckY + 6];
+    } else if (p.anim === 0) {                         // idle
+      legA = [-7, 0]; legB = [7, 0];
+      armA = [-9, neckY + 16]; armB = [9, neckY + 16];
+    } else {                                           // running
+      const s = Math.sin(p.anim * 2);
+      const legLen = -hipY;
+      legA = [s * 11, hipY + legLen * (1 - Math.max(0, -s) * 0.15)];
+      legB = [-s * 11, hipY + legLen * (1 - Math.max(0, s) * 0.15)];
+      armA = [-s * 11, neckY + 16];
+      armB = [s * 11, neckY + 16];
+    }
+    if (armed) armA = [f * 15, -40];                   // gun arm points straight ahead
+    seg([0, hipY, legA[0], legA[1]]);
+    seg([0, hipY, legB[0], legB[1]]);
+    seg([0, neckY + 4, armA[0], armA[1]]);
+    seg([0, neckY + 4, armB[0], armB[1]]);
+    if (armed) drawGun(f * 15, -40, f);
+  }
+
+  function drawPlayer(p) {
+    const cx = centerX(p), foot = p.y + p.h;
+    ctx.save();
+    ctx.strokeStyle = p.color;
+    ctx.fillStyle = p.color;
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    let tagY = p.y - 6;
+    if (p.state === 'tumble') {
+      ctx.translate(cx, p.y + p.h / 2);
+      ctx.rotate(p.angle);
+      ctx.translate(0, p.h / 2);
+      drawFigure(p, 'air');
+    } else if (p.state === 'down') {
+      ctx.translate(cx - p.fallDir * 29, foot - 11);
+      ctx.rotate(p.fallDir * Math.PI / 2);
+      drawFigure(p, 'lying');
+      tagY = foot - 28;
+    } else {
+      ctx.translate(cx, foot);
+      const pose = p.climbing ? 'climb' : p.crouch ? 'crouch' : (p.onGround ? 'ground' : 'air');
+      drawFigure(p, pose);
+    }
+    ctx.restore();
+
+    ctx.fillStyle = p.color;
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(p.name, cx, tagY);
+
+    // remaining shots
+    for (let i = 0; i < p.ammo; i++) {
+      const bx = cx - (p.ammo - 1) * 5 + i * 10;
+      ctx.fillStyle = '#e0a800';
+      roundRect(bx - 2.5, tagY - 24, 5, 10, 2);
+      ctx.fill();
+    }
+  }
+
+  function drawBubbles() {
+    for (const b of bubbles) {
+      const wob = Math.sin(b.t * 3) * 1.2;
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      const g = ctx.createRadialGradient(-6, -6, 2, 0, 0, b.r);
+      g.addColorStop(0, 'rgba(255,255,255,0.85)');
+      g.addColorStop(0.5, 'rgba(180,225,255,0.35)');
+      g.addColorStop(1, 'rgba(120,190,255,0.55)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, b.r + wob, b.r - wob, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      drawGun(-9, 3, 1, 1.1);
+      ctx.restore();
+    }
+  }
+
+  function drawBullets() {
+    for (const b of bullets) {
+      const d = Math.sign(b.vx);
+      const trail = Math.min(30, b.traveled);
+      const g = ctx.createLinearGradient(b.x - d * trail, 0, b.x, 0);
+      g.addColorStop(0, 'rgba(255,200,60,0)');
+      g.addColorStop(1, 'rgba(255,200,60,0.8)');
+      ctx.fillStyle = g;
+      ctx.fillRect(Math.min(b.x, b.x - d * trail), b.y - 1, trail, 2);
+      ctx.fillStyle = '#ffe680';
+      ctx.fillRect(b.x - 4, b.y - 1.5, 8, 3);
+    }
+  }
+
+  function drawParticles() {
+    for (const q of particles) {
+      ctx.globalAlpha = q.life / q.max;
+      ctx.fillStyle = q.color;
+      ctx.fillRect(q.x - q.size / 2, q.y - q.size / 2, q.size, q.size);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHud() {
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.textAlign = 'left';
+    ctx.fillText('P1  A/D move · S crouch · L-Ctrl jump/climb · L-Shift shoot', 12, H - 10);
+    ctx.textAlign = 'right';
+    ctx.fillText('P2  ←/→ move · ↓ crouch · R-Ctrl jump/climb · R-Shift shoot', W - 12, H - 10);
+    ctx.textAlign = 'center';
+    ctx.fillText('Ladders: hold jump to climb, down to go down · Grab a bubble for a 3-shot gun · Crouch to dodge shots · Crouch + jump drops through', W / 2, H - 28);
+    drawScoreboard();
+  }
+
+  // Top-center board: one pip per fall, first to 5 falls loses.
+  function drawScoreboard() {
+    const cx = W / 2;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(cx - 160, 6, 320, 36, 10);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('FALLS', cx, 23);
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText(`(${MAX_FALLS} = out)`, cx, 36);
+
+    const [p1, p2] = players;
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.fillStyle = p1.color;
+    ctx.fillText('P1', cx - 140, 30);
+    ctx.fillStyle = p2.color;
+    ctx.fillText('P2', cx + 140, 30);
+
+    const pips = (p, startX, step) => {
+      for (let i = 0; i < MAX_FALLS; i++) {
+        ctx.beginPath();
+        ctx.arc(startX + i * step, 24, 7, 0, Math.PI * 2);
+        ctx.lineWidth = 1.5;
+        if (i < p.falls) {
+          ctx.fillStyle = p.color;
+          ctx.fill();
+          ctx.strokeStyle = '#fff';
+        } else {
+          ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+        }
+        ctx.stroke();
+      }
+    };
+    pips(p1, cx - 112, 18);   // fills left -> right toward the center
+    pips(p2, cx + 112, -18);  // fills right -> left toward the center
+  }
+
+  function drawGameOver() {
+    if (!winner) return;
+    const loser = players.find(p => p !== winner);
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 64px system-ui, sans-serif';
+    ctx.fillStyle = winner.color;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 3;
+    ctx.strokeText(`${winner.name} WINS!`, W / 2, H / 2 - 10);
+    ctx.fillText(`${winner.name} WINS!`, W / 2, H / 2 - 10);
+    ctx.font = '22px system-ui, sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`${loser.name} fell in ${MAX_FALLS} times`, W / 2, H / 2 + 30);
+    ctx.font = '18px system-ui, sans-serif';
+    ctx.fillText('Press Enter to play again', W / 2, H / 2 + 65);
+  }
+
+  // ---------- Main loop (fixed 60 Hz physics) ----------
+  const STEP = 1000 / 60;
+  let last = performance.now(), acc = 0;
+  function frame(now) {
+    acc += Math.min(100, now - last);
+    last = now;
+    while (acc >= STEP) {
+      players.forEach(update);
+      resolvePlayers(players[0], players[1]);
+      updateBullets();
+      updateBubbles();
+      updateParticles();
+      acc -= STEP;
+    }
+    drawBackground();
+    drawLadders();
+    drawPlatforms();
+    drawBubbles();
+    players.forEach(drawPlayer);
+    drawBullets();
+    drawParticles();
+    drawHud();
+    drawGameOver();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
