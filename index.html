@@ -48,6 +48,10 @@
   const BULLET_SPEED = 12;
   const GUN_SHOTS = 3;
   const MAX_FALLS = 5;
+  const LIGHTNING_CHANCE = 0.4; // share of bubbles that are lightning instead of a gun
+  const ELECTRIC_FRAMES = 600;  // 10 seconds of being electric
+  const SHOCK_FRAMES = 50;      // how long a shocked player fries before respawning
+  const SPAWN_SAFE = 90;        // 1.5 s of shock immunity after respawning
 
   // ---------- Level (random each match; the field never scrolls) ----------
   // All platforms are one-way: jump up through them, land on top,
@@ -62,12 +66,16 @@
   const PLAT_H = 14;
   const MAX_JUMP_RISE = 110;    // conservative: real jump is ~130px
 
-  function buildCandidate() {
+  // The first `starts` platforms are the start platforms, in player order.
+  function buildCandidate(starts) {
     const plats = [];
     const lw = rand(130, 180), rw = rand(130, 180);
     plats.push({ x: rand(15, 70), y: SPAWN_Y, w: lw, h: PLAT_H });             // P1 start
     plats.push({ x: W - rand(15, 70) - rw, y: SPAWN_Y, w: rw, h: PLAT_H });    // P2 start
-    if (Math.random() < 0.5) {                                                  // optional low middle platform
+    if (starts === 3) {                                                         // P3 start, bottom middle
+      const w = rand(120, 160);
+      plats.push({ x: W / 2 - w / 2 + rand(-40, 40), y: SPAWN_Y, w, h: PLAT_H });
+    } else if (Math.random() < 0.5) {                                           // optional low middle platform
       const w = rand(90, 150);
       plats.push({ x: W / 2 - w / 2 + rand(-60, 60), y: SPAWN_Y - rand(0, 30), w, h: PLAT_H });
     }
@@ -127,13 +135,17 @@
     return { x: Math.round(rand(span.lo + 20, span.hi - 20)), top: upper.y, bottom: lower.y, lower, upper };
   }
 
-  // Add ladders until every platform is reachable from both start platforms.
-  function addLadders(plats) {
+  // Platforms reachable from every start platform
+  function reachableByAll(plats, lads, starts) {
+    const sets = plats.slice(0, starts).map(s => reachFrom(plats, lads, s));
+    return plats.filter(p => sets.every(r => r.has(p)));
+  }
+
+  // Add ladders until every platform is reachable from every start platform.
+  function addLadders(plats, starts) {
     const lads = [];
     for (let i = 0; i < 10; i++) {
-      const r0 = reachFrom(plats, lads, plats[0]);
-      const r1 = reachFrom(plats, lads, plats[1]);
-      const both = plats.filter(p => r0.has(p) && r1.has(p));
+      const both = reachableByAll(plats, lads, starts);
       if (both.length === plats.length) break;
       // Connect the closest unreachable platform above a reachable one
       let best = null;
@@ -148,8 +160,7 @@
       if (!best) return null;
       lads.push(makeLadder(best.a, best.b, best.span));
     }
-    const r0 = reachFrom(plats, lads, plats[0]), r1 = reachFrom(plats, lads, plats[1]);
-    if (r0.size !== plats.length || r1.size !== plats.length) return null;
+    if (reachableByAll(plats, lads, starts).length !== plats.length) return null;
 
     // A few extra ladders across other too-tall gaps, at random
     const pairs = [];
@@ -170,10 +181,10 @@
     return lads;
   }
 
-  function generateLevel() {
+  function generateLevel(starts) {
     for (let tries = 0; tries < 500; tries++) {
-      const plats = buildCandidate();
-      const lads = addLadders(plats);
+      const plats = buildCandidate(starts);
+      const lads = addLadders(plats, starts);
       if (lads) return { plats, lads };
     }
     // Fallback: a known-good layout (all jumpable, no ladders needed)
@@ -188,13 +199,11 @@
   }
 
   function newLevel() {
-    const lvl = generateLevel();
+    const lvl = generateLevel(players.length);
     platforms = lvl.plats;
     ladders = lvl.lads;
     lowestTop = Math.max(...platforms.map(p => p.y));
-    players[0].spawnPlat = platforms[0];
-    players[1].spawnPlat = platforms[1];
-    players.forEach(respawn);
+    players.forEach((p, i) => { p.spawnPlat = platforms[i]; respawn(p); });
     bubbles = [];
     bullets = [];
     particles = [];
@@ -203,8 +212,9 @@
 
   // ---------- Input ----------
   const keys = new Set();
-  const GAME_KEYS = ['ArrowDown','ArrowLeft','ArrowRight',
-                     'KeyA','KeyS','KeyD','ControlLeft','ControlRight',
+  const GAME_KEYS = ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',
+                     'KeyW','KeyA','KeyS','KeyD',
+                     'KeyI','KeyJ','KeyK','KeyL','KeyH',
                      'ShiftLeft','ShiftRight','Space'];
   addEventListener('keydown', e => {
     // Block browser shortcuts like Ctrl+D (bookmark), Ctrl+S (save), Ctrl+A.
@@ -212,11 +222,10 @@
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
     if (e.code === 'Enter' && winner) restartMatch();
+    if (e.code === 'KeyM' && !e.repeat) toggleMusic();
   });
   addEventListener('keyup', e => keys.delete(e.code));
   addEventListener('blur', () => keys.clear());
-  // Ctrl+W can't be blocked by a page; this asks before the tab closes instead.
-  addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; });
 
   // ---------- Sound ----------
   // sounds/Wilhelm_Scream.ogg — Wikimedia Commons, CC0 (public domain dedication):
@@ -231,6 +240,7 @@
       audioCtx = new AC();
     }
     if (audioCtx.state === 'suspended') audioCtx.resume();
+    if (musicOn && !musicTimer) startMusic();   // music begins on the first key press / click
   }
   const screamFile = new Audio('sounds/Wilhelm_Scream.ogg');
   let screamFileOk = false;
@@ -288,14 +298,17 @@
   }
 
   let noiseBuf = null;
+  function ensureNoise() {
+    if (noiseBuf) return;
+    const len = Math.floor(audioCtx.sampleRate * 0.3);
+    noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  }
+
   function playBang() {
     if (!audioCtx) return;
-    if (!noiseBuf) {
-      const len = Math.floor(audioCtx.sampleRate * 0.3);
-      noiseBuf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
-      const d = noiseBuf.getChannelData(0);
-      for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
-    }
+    ensureNoise();
     const t = audioCtx.currentTime;
     const src = audioCtx.createBufferSource();
     src.buffer = noiseBuf;
@@ -309,6 +322,37 @@
     src.connect(lp).connect(g).connect(audioCtx.destination);
     src.start(t);
     src.stop(t + 0.25);
+  }
+
+  // Electric buzz: a wobbling sawtooth plus hiss
+  function playZap(dur) {
+    if (!audioCtx) return;
+    playBang();   // makes sure the noise buffer exists (and adds a crack)
+    const t = audioCtx.currentTime;
+    const o = audioCtx.createOscillator();
+    o.type = 'sawtooth';
+    o.frequency.value = 110;
+    const lfo = audioCtx.createOscillator();
+    lfo.type = 'square';
+    lfo.frequency.value = 33;
+    const lfoGain = audioCtx.createGain();
+    lfoGain.gain.value = 70;
+    lfo.connect(lfoGain).connect(o.frequency);
+    const hiss = audioCtx.createBufferSource();
+    hiss.buffer = noiseBuf;
+    hiss.loop = true;
+    const hp = audioCtx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 2500;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.45, t);
+    g.gain.setValueAtTime(0.4, t + dur * 0.7);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g);
+    hiss.connect(hp).connect(g);
+    g.connect(audioCtx.destination);
+    o.start(t); lfo.start(t); hiss.start(t);
+    o.stop(t + dur); lfo.stop(t + dur); hiss.stop(t + dur);
   }
 
   function playPop() {
@@ -326,28 +370,234 @@
     o.stop(t + 0.15);
   }
 
-  // ---------- Match / score ----------
-  let winner = null;   // set to the winning player when someone reaches 5 falls
+  // ---------- Background music (original 8-bit loop, synthesized) ----------
+  // 8 bars of eighth notes in A minor over Am - F - C - G:
+  // square-wave lead, triangle bass, noise drums.
+  const MUSIC_BPM = 140;
+  const STEP_SEC = 60 / MUSIC_BPM / 2;          // one eighth note
+  const _ = null;
+  const LEAD = [
+    76, _, 72, 69, 72, 76, 74, 72,   69, _, 72, 77, 76, _, 74, 72,
+    72, _, 76, 79, 76, 72, 74, 76,   74, _, 71, 67, 71, 74, 72, 71,
+    81, _, 79, 76, 79, _, 76, 72,    77, _, 76, 72, 69, _, 72, 74,
+    76, 79, 76, 72, 79, _, 84, _,    83, _, 79, 74, 71, _, 74, _,
+  ];
+  const BASS_ROOTS = [45, 41, 48, 43, 45, 41, 48, 43];   // A, F, C, G (one per bar)
+  const midiHz = n => 440 * Math.pow(2, (n - 69) / 12);
 
-  function onFall(p) {
+  let musicOn = true;
+  try { musicOn = localStorage.getItem('stickPlatformerMusic') !== 'off'; } catch (e) {}
+  let musicGain = null, musicTimer = null, musicStep = 0, nextStepTime = 0;
+
+  function tone(type, freq, t, dur, vol) {
+    const o = audioCtx.createOscillator();
+    o.type = type;
+    o.frequency.value = freq;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(vol, t);
+    g.gain.setValueAtTime(vol, t + dur * 0.7);
+    g.gain.linearRampToValueAtTime(0, t + dur);
+    o.connect(g).connect(musicGain);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
+  function drum(kind, t) {
+    const g = audioCtx.createGain();
+    g.connect(musicGain);
+    if (kind === 'kick') {
+      const o = audioCtx.createOscillator();
+      o.frequency.setValueAtTime(150, t);
+      o.frequency.exponentialRampToValueAtTime(40, t + 0.12);
+      g.gain.setValueAtTime(0.55, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      o.connect(g);
+      o.start(t); o.stop(t + 0.15);
+      return;
+    }
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBuf;
+    const f = audioCtx.createBiquadFilter();
+    const snare = kind === 'snare';
+    f.type = snare ? 'bandpass' : 'highpass';
+    f.frequency.value = snare ? 1800 : 7000;
+    const dur = snare ? 0.12 : 0.04;
+    g.gain.setValueAtTime(snare ? 0.3 : 0.12, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    src.connect(f).connect(g);
+    src.start(t); src.stop(t + dur + 0.01);
+  }
+
+  function scheduleStep(i, t) {
+    const bar = Math.floor(i / 8), pos = i % 8;
+    const n = LEAD[i];
+    if (n !== null) {
+      const len = LEAD[(i + 1) % LEAD.length] === null ? 2 : 1;   // a rest after = hold the note
+      tone('square', midiHz(n), t, STEP_SEC * len * 0.9, 0.08);
+    }
+    const root = BASS_ROOTS[bar];
+    tone('triangle', midiHz(pos % 2 ? root + 12 : root), t, STEP_SEC * 0.85, 0.25);  // octave bounce
+    if (pos === 0 || pos === 4) drum('kick', t);
+    if (pos === 2 || pos === 6) drum('snare', t);
+    if (pos % 2) drum('hat', t);
+  }
+
+  // Look-ahead scheduler: queue notes slightly ahead so timing stays tight.
+  function musicTick() {
+    if (!audioCtx || !musicOn) return;
+    const now = audioCtx.currentTime;
+    if (nextStepTime < now) nextStepTime = now + 0.05;   // e.g. after the tab was in the background
+    while (nextStepTime < now + 0.15) {
+      scheduleStep(musicStep, nextStepTime);
+      musicStep = (musicStep + 1) % LEAD.length;
+      nextStepTime += STEP_SEC;
+    }
+  }
+
+  function startMusic() {
+    if (!audioCtx) return;
+    ensureNoise();
+    if (!musicGain) {
+      musicGain = audioCtx.createGain();
+      musicGain.connect(audioCtx.destination);
+    }
+    const t = audioCtx.currentTime;
+    musicGain.gain.cancelScheduledValues(t);
+    musicGain.gain.setValueAtTime(0.6, t);
+    if (!musicTimer) musicTimer = setInterval(musicTick, 25);
+    musicTick();
+  }
+
+  function stopMusic() {
+    if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
+    if (musicGain) {
+      const t = audioCtx.currentTime;
+      musicGain.gain.cancelScheduledValues(t);
+      musicGain.gain.setValueAtTime(musicGain.gain.value, t);
+      musicGain.gain.linearRampToValueAtTime(0, t + 0.05);   // silences notes already queued
+    }
+  }
+
+  function toggleMusic() {
+    musicOn = !musicOn;
+    try { localStorage.setItem('stickPlatformerMusic', musicOn ? 'on' : 'off'); } catch (e) {}
+    if (musicOn) { unlockAudio(); startMusic(); } else stopMusic();
+  }
+
+  // Music button in the top-right corner of the playfield
+  const MUSIC_BTN = { x: W - 50, y: 8, w: 40, h: 32 };
+  function canvasPoint(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+  }
+  const onMusicBtn = pt => pt.x >= MUSIC_BTN.x && pt.x <= MUSIC_BTN.x + MUSIC_BTN.w &&
+                           pt.y >= MUSIC_BTN.y && pt.y <= MUSIC_BTN.y + MUSIC_BTN.h;
+  const inRect = (pt, b) => pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h;
+  // 2 / 3 player radio buttons, just left of the music button
+  const COUNT_BTNS = [
+    { n: 2, x: W - 140, y: 8, w: 40, h: 32 },
+    { n: 3, x: W - 98,  y: 8, w: 40, h: 32 },
+  ];
+  canvas.addEventListener('click', e => {
+    const pt = canvasPoint(e);
+    if (onMusicBtn(pt)) { toggleMusic(); return; }
+    unlockAudio();
+    if (inRect(pt, RESET_BTN)) clickReset();
+    const countBtn = COUNT_BTNS.find(b => inRect(pt, b));
+    if (countBtn) setPlayerCount(countBtn.n);
+  });
+  canvas.addEventListener('mousemove', e => {
+    const pt = canvasPoint(e);
+    const hot = onMusicBtn(pt) || inRect(pt, RESET_BTN) || COUNT_BTNS.some(b => inRect(pt, b));
+    canvas.style.cursor = hot ? 'pointer' : 'default';
+  });
+
+  // ---------- Match / score ----------
+  // Elimination: falling in 5 times knocks you out; the last player left wins.
+  let winner = null;   // set to the winning player when only one is left
+
+  // All-time tally of match wins and losses per player, saved in the browser.
+  // The winner of a match gets a win; everyone else in that match gets a loss.
+  const TALLY_KEY = 'stickPlatformerTally';
+  const emptyTally = () => ({ P1: { w: 0, l: 0 }, P2: { w: 0, l: 0 }, P3: { w: 0, l: 0 } });
+  let tally = emptyTally();
+  try {
+    const saved = JSON.parse(localStorage.getItem(TALLY_KEY));
+    if (saved && typeof saved.P1 === 'number') {
+      // older 2-player format stored only wins: each player's losses were the other's wins
+      tally.P1 = { w: saved.P1 | 0, l: saved.P2 | 0 };
+      tally.P2 = { w: saved.P2 | 0, l: saved.P1 | 0 };
+    } else if (saved) {
+      for (const k of ['P1', 'P2', 'P3']) {
+        if (saved[k]) tally[k] = { w: saved[k].w | 0, l: saved[k].l | 0 };
+      }
+    }
+  } catch (e) {}
+  const saveTally = () => { try { localStorage.setItem(TALLY_KEY, JSON.stringify(tally)); } catch (e) {} };
+
+  // Reset needs a second click within 2.5 s so it can't be wiped by accident
+  const RESET_BTN = { x: 196, y: 8, w: 52, h: 32 };
+  let resetArmedUntil = 0;
+  function clickReset() {
+    const now = performance.now();
+    if (now < resetArmedUntil) {
+      tally = emptyTally();
+      saveTally();
+      resetArmedUntil = 0;
+    } else {
+      resetArmedUntil = now + 2500;
+    }
+  }
+
+  function onFall(p, zapped = false) {
     p.falls++;
+    if (zapped) playZap(0.8);
     playScream();
-    if (p.falls >= MAX_FALLS && !winner) {
-      winner = players.find(o => o !== p);
-      keys.clear();
+    if (p.falls >= MAX_FALLS && !p.out && !winner) {
+      p.out = true;                         // finishes falling / frying, then leaves the field
+      const left = players.filter(o => !o.out);
+      if (left.length === 1) {
+        winner = left[0];
+        for (const o of players) tally[o.name][o === winner ? 'w' : 'l']++;
+        saveTally();
+        keys.clear();
+      }
     }
   }
 
   function restartMatch() {
     winner = null;
-    for (const p of players) p.falls = 0;
+    for (const p of players) { p.falls = 0; p.out = false; p.removed = false; }
     newLevel();
   }
 
+  // Back to your start platform, or off the field if you've been knocked out
+  function respawnOrRemove(p) {
+    if (p.out) p.removed = true;
+    else respawn(p);
+  }
+
+  // Players still on the field
+  const live = () => players.filter(p => !p.removed);
+
+  let playerCount = 2;
+  try { if (localStorage.getItem('stickPlatformerPlayers') === '3') playerCount = 3; } catch (e) {}
+
+  // Switching between 2 and 3 players starts a fresh match
+  function setPlayerCount(n) {
+    if (n === players.length) return;
+    playerCount = n;
+    try { localStorage.setItem('stickPlatformerPlayers', String(n)); } catch (e) {}
+    players = allPlayers.slice(0, n);
+    keys.clear();
+    restartMatch();
+  }
+
   // ---------- Players ----------
-  function makePlayer(name, color, controls, facing) {
+  // `light` is a brighter version of the color for text on dark panels
+  function makePlayer(name, color, light, controls, facing) {
     return {
-      name, color, controls, spawnPlat: null, spawnFacing: facing, facing,
+      name, color, light, controls, spawnPlat: null, spawnFacing: facing, facing,
       w: 22, h: STAND_H,
       x: 0, y: 0, vx: 0, vy: 0, prevBottom: 0,
       onGround: false, coyote: 0, jumpBuf: 0,
@@ -357,8 +607,9 @@
       climbing: null, climbAnim: 0,
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
-      falls: 0, falling: false,
+      falls: 0, falling: false, out: false, removed: false,
       ammo: 0,
+      electric: 0, shockTimer: 0, safe: 0,
     };
   }
   function respawn(p) {
@@ -374,15 +625,20 @@
     p.facing = p.spawnFacing;
     p.falling = false;
     p.climbing = null;
-    p.ammo = 0;               // falling in loses your gun
+    p.ammo = 0;               // falling in loses your gun...
+    p.electric = 0;           // ...and your charge
+    p.safe = SPAWN_SAFE;
   }
 
-  const players = [
-    makePlayer('P1', '#1e5fd8',
-      { left: 'KeyA', right: 'KeyD', down: 'KeyS', jump: 'ControlLeft', use: 'ShiftLeft' }, 1),
-    makePlayer('P2', '#d8341e',
-      { left: 'ArrowLeft', right: 'ArrowRight', down: 'ArrowDown', jump: 'ControlRight', use: 'ShiftRight' }, -1),
+  const allPlayers = [
+    makePlayer('P1', '#1e5fd8', '#7fb0ff',
+      { left: 'KeyA', right: 'KeyD', down: 'KeyS', jump: 'KeyW', use: 'ShiftLeft' }, 1),
+    makePlayer('P2', '#d8341e', '#ff8a78',
+      { left: 'ArrowLeft', right: 'ArrowRight', down: 'ArrowDown', jump: 'ArrowUp', use: 'ShiftRight' }, -1),
+    makePlayer('P3', '#1f9a3c', '#7be08e',
+      { left: 'KeyJ', right: 'KeyL', down: 'KeyK', jump: 'KeyI', use: 'KeyH' }, 1),
   ];
+  let players = allPlayers.slice(0, playerCount);   // players in the current match
 
   // Power-ups, shots and effects
   let bubbles = [];
@@ -472,6 +728,14 @@
     p.jumpHeld = jump; p.downHeld = down; p.useHeld = use;
 
     p.prevBottom = p.y + p.h;
+    if (p.electric > 0) p.electric--;
+    if (p.safe > 0) p.safe--;
+
+    if (p.state === 'shocked') {       // frozen in place, frying, then respawn
+      p.vx = p.vy = 0;
+      if (--p.shockTimer <= 0) respawnOrRemove(p);
+      return;
+    }
 
     if (p.state === 'normal' && p.climbing) {
       // (getting off the ladder takes effect next frame, so the landing check
@@ -573,7 +837,7 @@
       onFall(p);
     }
     // Fell off the bottom -> back to your start platform
-    if (p.y > H + 150) respawn(p);
+    if (p.y > H + 150) respawnOrRemove(p);
 
     // Running animation phase
     if (p.onGround && Math.abs(p.vx) > 0.3) p.anim += Math.abs(p.vx) * 0.07;
@@ -612,7 +876,35 @@
     setCrouch(p, false);
   }
 
+  // An electric player touched the victim: the victim loses the round,
+  // and the zapper's charge is used up.
+  function shock(victim, zapper) {
+    zapper.electric = 0;
+    victim.state = 'shocked';
+    victim.shockTimer = SHOCK_FRAMES;
+    victim.climbing = null;
+    victim.vx = victim.vy = 0;
+    victim.falling = true;           // so the fall below doesn't count twice
+    onFall(victim, true);
+    for (let i = 0; i < 24; i++) {
+      particles.push({ x: centerX(victim) + rand(-12, 12), y: victim.y + rand(0, victim.h),
+                       vx: rand(-3, 3), vy: rand(-4, 1), life: 25, max: 25, size: 3,
+                       color: Math.random() < 0.5 ? '#fff7a0' : '#ffd400' });
+    }
+  }
+
   function resolvePlayers(a, b) {
+    // Electric touch beats everything (even tumbling or lying down).
+    // Two electric players just bump like normal.
+    if (overlapX(a, b) && overlapY(a, b)) {
+      for (const [zapper, victim] of [[a, b], [b, a]]) {
+        if (zapper.electric > 0 && zapper.state !== 'shocked' && !zapper.falling &&
+            victim.electric === 0 && victim.state !== 'shocked' && !victim.falling && victim.safe === 0) {
+          shock(victim, zapper);
+          return;
+        }
+      }
+    }
     // Tumbling or knocked-down players pass through everyone
     if (a.state !== 'normal' || b.state !== 'normal') return;
     if (!overlapX(a, b) || !overlapY(a, b)) return;
@@ -663,7 +955,7 @@
       b.x += b.vx;
       b.traveled += Math.abs(b.vx);
       const lo = Math.min(x0, b.x), hi = Math.max(x0, b.x);
-      for (const t of players) {
+      for (const t of live()) {
         if (t === b.owner || t.state !== 'normal') continue;
         // Crouched players are short enough for a standing shot to pass over them
         if (hi >= t.x && lo <= t.x + t.w && b.y >= t.y && b.y <= t.y + t.h) {
@@ -695,6 +987,7 @@
     if (Math.abs(b.vx) < 0.5) b.vx = 0.5 * (Math.random() < 0.5 ? -1 : 1);
     if (Math.abs(b.vy) < 0.5) b.vy = 0.5 * (Math.random() < 0.5 ? -1 : 1);
     b.r = r;
+    b.kind = Math.random() < LIGHTNING_CHANCE ? 'lightning' : 'gun';
     b.inside = false;
     b.t = rand(0, 10);
     bubbles.push(b);
@@ -724,16 +1017,22 @@
         if (b.y < b.r)     { b.y = b.r;     b.vy = Math.abs(b.vy); }
         if (b.y > H - b.r) { b.y = H - b.r; b.vy = -Math.abs(b.vy); }
       }
-      for (const p of players) {
-        if (p.state !== 'normal' || !circleHitsRect(b, p)) continue;
-        p.ammo = GUN_SHOTS;
+      for (const p of live()) {
+        if (p.state !== 'normal' || p.falling || !circleHitsRect(b, p)) continue;
+        if (b.kind === 'lightning') {
+          p.electric = ELECTRIC_FRAMES;
+          playZap(0.3);
+        } else {
+          p.ammo = GUN_SHOTS;
+        }
         b.dead = true;
         playPop();
         for (let i = 0; i < 14; i++) {
           const a = (i / 14) * Math.PI * 2;
           particles.push({ x: b.x + Math.cos(a) * b.r, y: b.y + Math.sin(a) * b.r,
                            vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
-                           life: 18, max: 18, size: 2.5, color: '#e0f4ff' });
+                           life: 18, max: 18, size: 2.5,
+                           color: b.kind === 'lightning' ? '#fff19a' : '#e0f4ff' });
         }
         break;
       }
@@ -821,10 +1120,46 @@
     ctx.restore();
   }
 
+  // Lightning bolt icon centered on (x, y), about 20px tall at scale 1.
+  function drawBolt(x, y, scale = 1) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    ctx.beginPath();
+    ctx.moveTo(3, -10); ctx.lineTo(-6, 1); ctx.lineTo(-1, 1);
+    ctx.lineTo(-3, 10); ctx.lineTo(6, -2); ctx.lineTo(1, -2);
+    ctx.closePath();
+    ctx.fillStyle = '#ffd400';
+    ctx.fill();
+    ctx.strokeStyle = '#7a5a00';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Crackling arcs around a player's body
+  function drawSparks(p, count) {
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = 'miter';
+    for (let i = 0; i < count; i++) {
+      ctx.strokeStyle = Math.random() < 0.5 ? '#fffbd0' : '#ffd400';
+      let x = p.x + rand(-6, p.w + 6), y = p.y + rand(0, p.h);
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (let s = 0; s < 4; s++) {
+        x += rand(-9, 9); y += rand(-9, 9);
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
   // Draws the stick figure with its feet at (0,0), body pointing up (negative y).
   function drawFigure(p, pose) {
     const f = p.facing;
-    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb';
+    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb' && pose !== 'shock';
     const seg = (pts) => {
       ctx.beginPath();
       ctx.moveTo(pts[0], pts[1]);
@@ -873,6 +1208,9 @@
     } else if (pose === 'lying') {
       legA = [-7, 0]; legB = [7, 0];
       armA = [-12, neckY + 6]; armB = [12, neckY + 6];
+    } else if (pose === 'shock') {                     // stiff, limbs splayed
+      legA = [-13, 0]; legB = [13, 0];
+      armA = [-17, -58]; armB = [17, -58];
     } else if (p.anim === 0) {                         // idle
       legA = [-7, 0]; legB = [7, 0];
       armA = [-9, neckY + 16]; armB = [9, neckY + 16];
@@ -893,16 +1231,34 @@
   }
 
   function drawPlayer(p) {
-    const cx = centerX(p), foot = p.y + p.h;
+    let cx = centerX(p);
+    const foot = p.y + p.h;
+    const electric = p.electric > 0 && p.state !== 'shocked';
     ctx.save();
-    ctx.strokeStyle = p.color;
-    ctx.fillStyle = p.color;
+    // blink while shock-immune after respawning; blink faster as the charge runs out
+    if (p.safe > 0 && Math.floor(p.safe / 5) % 2 === 0) ctx.globalAlpha = 0.35;
+    let color = p.color;
+    if (electric && !(p.electric < 120 && Math.floor(p.electric / 6) % 2 === 0)) {
+      ctx.shadowColor = '#ffe600';
+      ctx.shadowBlur = 16;
+    }
+    if (p.state === 'shocked') {
+      color = Math.floor(p.shockTimer / 3) % 2 ? '#ffffff' : '#ffd400';
+      cx += rand(-2, 2);
+      ctx.shadowColor = '#ffe600';
+      ctx.shadowBlur = 20;
+    }
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
     ctx.lineWidth = 4;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
     let tagY = p.y - 6;
-    if (p.state === 'tumble') {
+    if (p.state === 'shocked') {
+      ctx.translate(cx, foot);
+      drawFigure(p, 'shock');
+    } else if (p.state === 'tumble') {
       ctx.translate(cx, p.y + p.h / 2);
       ctx.rotate(p.angle);
       ctx.translate(0, p.h / 2);
@@ -919,10 +1275,22 @@
     }
     ctx.restore();
 
+    if (p.state === 'shocked') drawSparks(p, 6);
+    else if (electric && Math.random() < 0.7) drawSparks(p, 2);
+
     ctx.fillStyle = p.color;
     ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(p.name, cx, tagY);
+
+    // seconds of charge left, next to the name
+    if (electric) {
+      drawBolt(cx + 18, tagY - 5, 0.6);
+      ctx.fillStyle = '#7a5a00';
+      ctx.font = 'bold 11px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(Math.ceil(p.electric / 60), cx + 24, tagY - 1);
+    }
 
     // remaining shots
     for (let i = 0; i < p.ammo; i++) {
@@ -938,10 +1306,11 @@
       const wob = Math.sin(b.t * 3) * 1.2;
       ctx.save();
       ctx.translate(b.x, b.y);
+      const lightning = b.kind === 'lightning';
       const g = ctx.createRadialGradient(-6, -6, 2, 0, 0, b.r);
       g.addColorStop(0, 'rgba(255,255,255,0.85)');
-      g.addColorStop(0.5, 'rgba(180,225,255,0.35)');
-      g.addColorStop(1, 'rgba(120,190,255,0.55)');
+      g.addColorStop(0.5, lightning ? 'rgba(255,240,150,0.35)' : 'rgba(180,225,255,0.35)');
+      g.addColorStop(1, lightning ? 'rgba(255,210,60,0.55)' : 'rgba(120,190,255,0.55)');
       ctx.fillStyle = g;
       ctx.beginPath();
       ctx.ellipse(0, 0, b.r + wob, b.r - wob, 0, 0, Math.PI * 2);
@@ -949,7 +1318,8 @@
       ctx.strokeStyle = 'rgba(255,255,255,0.9)';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      drawGun(-9, 3, 1, 1.1);
+      if (lightning) drawBolt(0, 0, 1.1);
+      else drawGun(-9, 3, 1, 1.1);
       ctx.restore();
     }
   }
@@ -978,43 +1348,151 @@
   }
 
   function drawHud() {
-    ctx.font = '12px system-ui, sans-serif';
+    const three = players.length === 3;
+    ctx.font = (three ? '11px' : '12px') + ' system-ui, sans-serif';
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.textAlign = 'left';
-    ctx.fillText('P1  A/D move · S crouch · L-Ctrl jump/climb · L-Shift shoot', 12, H - 10);
+    ctx.fillText(three ? 'P1  A/D move · W jump · S crouch · L-Shift shoot'
+                       : 'P1  A/D move · W jump/climb · S crouch · L-Shift shoot', 12, H - 10);
     ctx.textAlign = 'right';
-    ctx.fillText('P2  ←/→ move · ↓ crouch · R-Ctrl jump/climb · R-Shift shoot', W - 12, H - 10);
+    ctx.fillText(three ? 'P2  ←/→ move · ↑ jump · ↓ crouch · R-Shift shoot'
+                       : 'P2  ←/→ move · ↑ jump/climb · ↓ crouch · R-Shift shoot', W - 12, H - 10);
     ctx.textAlign = 'center';
-    ctx.fillText('Ladders: hold jump to climb, down to go down · Grab a bubble for a 3-shot gun · Crouch to dodge shots · Crouch + jump drops through', W / 2, H - 28);
+    if (three) ctx.fillText('P3  J/L move · I jump · K crouch · H shoot', W / 2, H - 10);
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.fillText('Bubbles: gun = 3 shots (crouch to dodge) · lightning = up to 10 s electric, one touch shocks a rival · Hold jump to climb ladders', W / 2, H - 28);
     drawScoreboard();
+    drawMusicButton();
+    drawPlayerCount();
+    drawTally();
   }
 
-  // Top-center board: one pip per fall, first to 5 falls loses.
+  // Top-left: all-time wins / losses per player, plus the reset button
+  function drawTally() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(10, 6, 180, 22 + players.length * 14, 10);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.font = 'bold 10px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('ALL-TIME', 18, 21);
+    ctx.fillText('W – L', 18, 35);
+    players.forEach((p, i) => {
+      const y = 21 + i * 14;
+      ctx.font = 'bold 12px system-ui, sans-serif';
+      ctx.fillStyle = p.light;
+      ctx.fillText(p.name, 80, y);
+      ctx.fillStyle = '#fff';
+      ctx.font = '12px system-ui, sans-serif';
+      ctx.fillText(`${tally[p.name].w} W  ·  ${tally[p.name].l} L`, 104, y);
+    });
+
+    const b = RESET_BTN;
+    const armed = performance.now() < resetArmedUntil;
+    ctx.fillStyle = armed ? 'rgba(200,40,30,0.85)' : 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.fillStyle = '#fff';
+    ctx.fillText(armed ? 'Sure?' : 'Reset', b.x + b.w / 2, b.y + b.h / 2 + 4);
+    ctx.restore();
+  }
+
+  function drawMusicButton() {
+    const b = MUSIC_BTN;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    // two beamed eighth notes
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+    ctx.fillStyle = ctx.strokeStyle = musicOn ? '#fff' : 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = 2;
+    for (const nx of [-6, 6]) {
+      ctx.beginPath();
+      ctx.ellipse(nx - 3, 7, 4, 3, -0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(nx, 7); ctx.lineTo(nx, -9);
+      ctx.stroke();
+    }
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-6, -8); ctx.lineTo(6, -8);
+    ctx.stroke();
+    if (!musicOn) {                      // red slash when muted
+      ctx.strokeStyle = '#ff5a4a';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-13, 11); ctx.lineTo(13, -11);
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillText('M', b.x + b.w / 2, b.y + b.h + 11);
+  }
+
+  // 2 / 3 player radio buttons
+  function drawPlayerCount() {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(W - 144, 6, 90, 36, 10);
+    ctx.fill();
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 9px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('PLAYERS', W - 99, 17);
+    for (const b of COUNT_BTNS) {
+      const on = players.length === b.n;
+      const cx = b.x + 13, cy = 30;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      if (on) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+      }
+      ctx.font = (on ? 'bold ' : '') + '13px system-ui, sans-serif';
+      ctx.fillStyle = on ? '#fff' : 'rgba(255,255,255,0.6)';
+      ctx.textAlign = 'left';
+      ctx.fillText(String(b.n), cx + 10, cy + 5);
+    }
+    ctx.restore();
+  }
+
+  // Top-center board: one pip per fall; 5 falls and you're out.
   function drawScoreboard() {
     const cx = W / 2;
+    const groupW = 104;
+    const panelW = players.length * groupW + 16;
+    const left = cx - panelW / 2;
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    roundRect(cx - 160, 6, 320, 36, 10);
+    roundRect(left, 6, panelW, 36, 10);
     ctx.fill();
 
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 11px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.font = 'bold 9px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('FALLS', cx, 23);
-    ctx.font = '10px system-ui, sans-serif';
-    ctx.fillStyle = 'rgba(255,255,255,0.7)';
-    ctx.fillText(`(${MAX_FALLS} = out)`, cx, 36);
+    ctx.fillText(`FALLS · ${MAX_FALLS} AND YOU'RE OUT`, cx, 17);
 
-    const [p1, p2] = players;
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    ctx.fillStyle = p1.color;
-    ctx.fillText('P1', cx - 140, 30);
-    ctx.fillStyle = p2.color;
-    ctx.fillText('P2', cx + 140, 30);
-
-    const pips = (p, startX, step) => {
+    players.forEach((p, gi) => {
+      const gx = left + 8 + gi * groupW + 4;
+      ctx.textAlign = 'left';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.fillStyle = p.light;
+      ctx.fillText(p.name, gx, 35);
       for (let i = 0; i < MAX_FALLS; i++) {
         ctx.beginPath();
-        ctx.arc(startX + i * step, 24, 7, 0, Math.PI * 2);
+        ctx.arc(gx + 32 + i * 14, 31, 5.5, 0, Math.PI * 2);
         ctx.lineWidth = 1.5;
         if (i < p.falls) {
           ctx.fillStyle = p.color;
@@ -1025,14 +1503,20 @@
         }
         ctx.stroke();
       }
-    };
-    pips(p1, cx - 112, 18);   // fills left -> right toward the center
-    pips(p2, cx + 112, -18);  // fills right -> left toward the center
+      if (p.out) {
+        ctx.font = 'bold 12px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#ff5a4a';
+        ctx.strokeStyle = 'rgba(0,0,0,0.8)';
+        ctx.lineWidth = 3;
+        ctx.strokeText('OUT', gx + 60, 35);
+        ctx.fillText('OUT', gx + 60, 35);
+      }
+    });
   }
 
   function drawGameOver() {
     if (!winner) return;
-    const loser = players.find(p => p !== winner);
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = 'center';
@@ -1044,9 +1528,14 @@
     ctx.fillText(`${winner.name} WINS!`, W / 2, H / 2 - 10);
     ctx.font = '22px system-ui, sans-serif';
     ctx.fillStyle = '#fff';
-    ctx.fillText(`${loser.name} fell in ${MAX_FALLS} times`, W / 2, H / 2 + 30);
+    const losers = players.filter(p => p !== winner);
+    ctx.fillText(losers.length === 1 ? `${losers[0].name} fell in ${MAX_FALLS} times` : 'Last one standing!',
+                 W / 2, H / 2 + 30);
+    ctx.font = '16px system-ui, sans-serif';
+    const record = players.map(p => `${p.name} ${tally[p.name].w}–${tally[p.name].l}`).join('   ·   ');
+    ctx.fillText(`All-time W–L:   ${record}`, W / 2, H / 2 + 58);
     ctx.font = '18px system-ui, sans-serif';
-    ctx.fillText('Press Enter to play again', W / 2, H / 2 + 65);
+    ctx.fillText('Press Enter to play again', W / 2, H / 2 + 90);
   }
 
   // ---------- Main loop (fixed 60 Hz physics) ----------
@@ -1056,8 +1545,11 @@
     acc += Math.min(100, now - last);
     last = now;
     while (acc >= STEP) {
-      players.forEach(update);
-      resolvePlayers(players[0], players[1]);
+      const field = live();
+      field.forEach(update);
+      for (let i = 0; i < field.length; i++) {
+        for (let j = i + 1; j < field.length; j++) resolvePlayers(field[i], field[j]);
+      }
       updateBullets();
       updateBubbles();
       updateParticles();
@@ -1067,7 +1559,7 @@
     drawLadders();
     drawPlatforms();
     drawBubbles();
-    players.forEach(drawPlayer);
+    live().forEach(drawPlayer);
     drawBullets();
     drawParticles();
     drawHud();
