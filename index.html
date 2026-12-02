@@ -48,6 +48,8 @@
   const ROLL_FRAMES = 11;       // crouching while running forward = a roll this long
   const ROLL_SPEED = 7;
   const ROLL_MIN_SPEED = 3;     // must be running at least this fast to roll
+  const VAULT_V = -8;           // a roll into a crouched player flips up and over them...
+  const VAULT_FRAMES = Math.round(2 * -VAULT_V / 0.6);   // ...for about this long (the time in the air)
   const BULLET_SPEED = 12;
   const GUN_SHOTS = 3;
   const MAX_FALLS = 5;
@@ -57,6 +59,7 @@
   const SHOE_JUMPS = 5;         // jump shoes wear out after this many air jumps
   const ELECTRIC_FRAMES = 300;  // 5 seconds of being electric
   const SHOCK_FRAMES = 50;      // how long a shocked player fries before respawning
+  const MELT_FRAMES = 75;       // how long a skull-hit player takes to melt into a puddle
   const SPAWN_SAFE = 90;        // 1.5 s of shock immunity after respawning
 
   // ---------- Level (random each match; the field never scrolls) ----------
@@ -228,6 +231,8 @@
     bullets = [];
     particles = [];
     bubbleTimer = 180;
+    skullTimer = 480;
+    puddles = [];
   }
 
   // ---------- Input ----------
@@ -797,8 +802,10 @@
       jumpHeld: false, downHeld: false, useHeld: false,
       dropTimer: 0, anim: 0,
       crouch: false, stun: 0,
-      roll: 0, rollDir: 1, rollAngle: 0,
+      roll: 0, rollDir: 1, rollAngle: 0, rollLen: 1, vault: false,
+      shotFall: false,          // a shot already counted this knock-over as a fall
       climbing: null, climbAnim: 0,
+      ladderCool: 0,            // frames before holding up can grab a ladder again
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
@@ -817,6 +824,8 @@
     p.state = 'normal';
     p.stun = 0;
     p.roll = 0;
+    p.vault = false;
+    p.shotFall = false;
     p.angle = 0;
     p.facing = p.spawnFacing;
     p.falling = false;
@@ -843,6 +852,9 @@
   let bullets = [];
   let particles = [];
   let bubbleTimer = 180;
+  const SKULL_EVERY = [600, 900];   // a skull bubble every 10-15 seconds (one at a time)
+  let skullTimer = 480;
+  let puddles = [];                 // left behind by players who melted
 
   newLevel();
 
@@ -872,6 +884,7 @@
 
   function startClimb(p, l) {
     p.roll = 0;
+    p.vault = false;
     setCrouch(p, false);
     p.airJumpUsed = false;      // grabbing a ladder counts as touching down
     p.climbing = l;
@@ -887,6 +900,7 @@
     const dir = (right ? 1 : 0) - (left ? 1 : 0);
     if (dir !== 0) {                // step off sideways
       p.climbing = null;
+      p.ladderCool = 15;            // so a held up key doesn't grab straight back on
       p.facing = dir;
       p.vx = dir * 3;
       return;
@@ -930,7 +944,27 @@
     p.prevBottom = p.y + p.h;
     if (p.electric > 0) p.electric--;
     if (p.safe > 0) p.safe--;
+    if (p.ladderCool > 0) p.ladderCool--;
 
+    if (p.state === 'melting') {       // melting in place, then respawn
+      p.vx = 0;
+      if (!p.onGround) {               // hit in mid-air: drop onto whatever is below while melting
+        p.vy = Math.min(MAX_FALL, p.vy + GRAVITY);
+        p.y += p.vy;
+        for (const pl of platforms) {
+          if (overlapX(p, pl) && p.prevBottom <= pl.y + 0.01 && p.y + p.h >= pl.y) {
+            p.y = pl.y - p.h; p.vy = 0; p.onGround = true;
+            break;
+          }
+        }
+      }
+      if (--p.meltTimer <= 0 || p.y > H + 150) {
+        // leave the puddle behind for a moment
+        puddles.push({ x: centerX(p), y: p.y + p.h, color: p.color, life: 120, max: 120 });
+        respawnOrRemove(p);
+      }
+      return;
+    }
     if (p.state === 'shocked') {       // frozen in place, frying, then respawn
       p.vx = p.vy = 0;
       if (--p.shockTimer <= 0) respawnOrRemove(p);
@@ -946,8 +980,10 @@
     }
 
     if (p.state === 'normal' && !p.climbing) {
-      // Ladders: jump key grabs and climbs, down at the top climbs down
-      const grab = jumpPressed ? ladderAt(p, 'grab') : null;
+      // Ladders: pressing jump, or holding it while passing one, grabs and climbs;
+      // down at the top climbs down
+      const wantsLadder = jumpPressed || (jump && p.ladderCool === 0 && p.stun === 0);
+      const grab = wantsLadder ? ladderAt(p, 'grab') : null;
       const descend = !grab && downPressed && p.onGround ? ladderAt(p, 'top') : null;
       if (grab || descend) {
         startClimb(p, grab || descend);
@@ -960,11 +996,12 @@
       // Roll: crouching while running forward
       if (p.roll === 0 && downPressed && p.onGround && p.stun === 0 && input !== 0 &&
           Math.sign(p.vx) === input && Math.abs(p.vx) > ROLL_MIN_SPEED) {
-        p.roll = ROLL_FRAMES;
+        p.roll = p.rollLen = ROLL_FRAMES;
         p.rollDir = input;
         p.rollAngle = 0;
       }
-      if (p.roll > 0 && !p.onGround) p.roll = 0;   // rolled off an edge
+      if (p.vault && p.onGround) { p.vault = false; p.roll = 0; }   // landed after flipping over someone
+      if (p.roll > 0 && !p.onGround && !p.vault) p.roll = 0;     // rolled off an edge
 
       // Crouch (only while standing on something); a roll is a crouch too
       setCrouch(p, (down && p.onGround) || p.roll > 0);
@@ -974,9 +1011,9 @@
 
       // Horizontal movement
       if (p.roll > 0) {
-        // fast at first, easing off; one full somersault over the roll
-        p.vx = p.rollDir * ROLL_SPEED * (0.6 + 0.4 * p.roll / ROLL_FRAMES);
-        p.rollAngle += p.rollDir * 2 * Math.PI / ROLL_FRAMES;
+        // fast at first, easing off; one full somersault over the roll (or vault)
+        p.vx = p.rollDir * ROLL_SPEED * (0.6 + 0.4 * p.roll / p.rollLen);
+        p.rollAngle += p.rollDir * 2 * Math.PI / p.rollLen;
         p.roll--;
       } else if (dir !== 0) {
         p.vx += dir * (p.onGround ? RUN_ACCEL : AIR_ACCEL);
@@ -1028,7 +1065,11 @@
       p.angle += 0.3 * p.fallDir;
     } else if (p.state === 'down') {
       p.vx *= 0.8;
-      if (--p.downTimer <= 0) { p.state = 'normal'; p.angle = 0; p.stun = 0; }
+      if (--p.downTimer <= 0) {
+        // shot: back to the start platform like after a fall (or off the field if that was the 5th)
+        if (p.shotFall) { respawnOrRemove(p); return; }
+        p.state = 'normal'; p.angle = 0; p.stun = 0;
+      }
     }
     if (p.dropTimer > 0) p.dropTimer--;
 
@@ -1067,7 +1108,7 @@
     const below = p.y - lowestTop;
     if (!p.falling && below > (canRecover ? 50 : 0) && (p.vy > 0 || below > 50)) {
       p.falling = true;
-      onFall(p);
+      if (!p.shotFall) onFall(p);       // a shot that knocked them off already counted
     }
     // Fell off the bottom -> back to your start platform
     if (p.y > H + 150) respawnOrRemove(p);
@@ -1107,7 +1148,18 @@
     p.angle = 0;
     p.climbing = null;
     p.roll = 0;
+    p.vault = false;
     setCrouch(p, false);
+  }
+
+  // A roll into a crouched player: flip up and over them, keeping the roll's speed
+  function startVault(p) {
+    p.vault = true;
+    p.roll = p.rollLen = VAULT_FRAMES;
+    p.rollAngle = 0;
+    p.vy = VAULT_V;
+    p.vx = p.rollDir * ROLL_SPEED;
+    p.onGround = false;
   }
 
   // An electric player touched the victim: the victim loses the round,
@@ -1118,6 +1170,7 @@
     victim.shockTimer = SHOCK_FRAMES;
     victim.climbing = null;
     victim.roll = 0;
+    victim.vault = false;
     victim.vx = victim.vy = 0;
     victim.falling = true;           // so the fall below doesn't count twice
     onFall(victim, true);
@@ -1134,7 +1187,7 @@
     if (overlapX(a, b) && overlapY(a, b)) {
       for (const [zapper, victim] of [[a, b], [b, a]]) {
         if (zapper.electric > 0 && zapper.state !== 'shocked' && !zapper.falling &&
-            victim.electric === 0 && victim.state !== 'shocked' && !victim.falling && victim.safe === 0) {
+            victim.electric === 0 && victim.state !== 'shocked' && !victim.falling && !victim.shotFall && victim.safe === 0) {
           shock(victim, zapper);
           return;
         }
@@ -1160,14 +1213,21 @@
     if (a.roll > 0 && b.roll > 0) {     // two rollers bounce back off each other, one roll's distance
       separate(a, b, dir);
       for (const [p, away] of [[a, -dir], [b, dir]]) {
-        p.roll = ROLL_FRAMES;
+        p.roll = p.rollLen = ROLL_FRAMES;
         p.rollDir = away;
         p.vx = away * ROLL_SPEED;
       }
       return;
     }
-    if (a.crouch && b.crouch) {         // two crouchers just nudge apart (a roll into one stops)
-      a.roll = b.roll = 0;
+    // A roller hitting a crouched player flips over them; the croucher stays put
+    for (const [roller, croucher] of [[a, b], [b, a]]) {
+      if (roller.roll > 0 && croucher.crouch && croucher.roll === 0) {
+        if (!roller.vault) startVault(roller);
+        croucher.vx = 0;
+        return;
+      }
+    }
+    if (a.crouch && b.crouch) {         // two crouchers just nudge apart
       separate(a, b, dir);
       a.vx = b.vx = 0;
       return;
@@ -1204,11 +1264,13 @@
       b.traveled += Math.abs(b.vx);
       const lo = Math.min(x0, b.x), hi = Math.max(x0, b.x);
       for (const t of live()) {
-        if (t === b.owner || t.state !== 'normal') continue;
+        if (t === b.owner || t.state !== 'normal' || t.falling || t.out) continue;
         // Crouched players are short enough for a standing shot to pass over them
         if (hi >= t.x && lo <= t.x + t.w && b.y >= t.y && b.y <= t.y + t.h) {
           const dir = Math.sign(b.vx);
           knockOver(t, dir, 9, -6);
+          t.shotFall = true;        // being shot counts as a fall (once, even if it knocks them off)
+          onFall(t);
           b.dead = true;
           for (let i = 0; i < 10; i++) {
             particles.push({ x: centerX(t), y: b.y, vx: dir * rand(0.5, 3), vy: rand(-2.5, 1),
@@ -1223,7 +1285,8 @@
   }
 
   // ---------- Power-up bubbles ----------
-  function spawnBubble() {
+  // kind: a power-up picked by POWERUP_WEIGHTS, or 'skull'
+  function spawnBubble(kind = null) {
     const r = 20;
     const side = Math.floor(Math.random() * 4);
     const along = rand(1.2, 2.2), across = rand(-1.5, 1.5);
@@ -1235,10 +1298,10 @@
     if (Math.abs(b.vx) < 0.5) b.vx = 0.5 * (Math.random() < 0.5 ? -1 : 1);
     if (Math.abs(b.vy) < 0.5) b.vy = 0.5 * (Math.random() < 0.5 ? -1 : 1);
     b.r = r;
-    b.kind = 'gun';
+    b.kind = kind || 'gun';
     let roll = Math.random();
-    for (const [kind, share] of Object.entries(POWERUP_WEIGHTS)) {
-      if ((roll -= share) < 0) { b.kind = kind; break; }
+    if (!kind) for (const [k, share] of Object.entries(POWERUP_WEIGHTS)) {
+      if ((roll -= share) < 0) { b.kind = k; break; }
     }
     b.inside = false;
     b.t = rand(0, 10);
@@ -1253,8 +1316,15 @@
 
   function updateBubbles() {
     if (!matchOver() && --bubbleTimer <= 0) {
-      if (bubbles.length < 2) spawnBubble();
-      bubbleTimer = Math.round(rand(300, 600));   // every 5-10 seconds
+      // 3 players get 50% more power-ups: they come 1.5x as often and up to 3 can be out at once
+      const more = players.length === 3 ? 1.5 : 1;
+      if (bubbles.filter(b => b.kind !== 'skull').length < 2 * more) spawnBubble();
+      bubbleTimer = Math.round(rand(300, 600) / more);   // every 5-10 s (3.3-6.7 s with 3 players)
+    }
+    // Skull bubbles come on their own timer, so power-ups spawn just as often as before
+    if (!matchOver() && --skullTimer <= 0) {
+      if (!bubbles.some(b => b.kind === 'skull')) spawnBubble('skull');
+      skullTimer = Math.round(rand(SKULL_EVERY[0], SKULL_EVERY[1]));
     }
     for (const b of bubbles) {
       b.t += 0.05;
@@ -1271,7 +1341,20 @@
       }
       for (const p of live()) {
         if (p.state !== 'normal' || p.falling || !circleHitsRect(b, p)) continue;
-        if (b.kind === 'lightning') {
+        if (b.kind === 'skull') {
+          if (p.safe > 0) continue;       // just respawned: the skull passes through
+          onFall(p);                      // costs a life (and a scream)...
+          // ...then you melt into a puddle and start over (or leave, if that was the 5th)
+          p.state = 'melting';
+          p.meltTimer = MELT_FRAMES;
+          p.falling = true;               // so nothing else can count a fall meanwhile
+          p.electric = 0;
+          p.climbing = null;
+          p.roll = 0;
+          p.vault = false;
+          p.vx = p.vy = 0;
+          setCrouch(p, false);
+        } else if (b.kind === 'lightning') {
           p.electric = ELECTRIC_FRAMES;
           playZap(0.3);
         } else if (b.kind === 'shoes') {
@@ -1288,7 +1371,7 @@
           particles.push({ x: b.x + Math.cos(a) * b.r, y: b.y + Math.sin(a) * b.r,
                            vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
                            life: 18, max: 18, size: 2.5,
-                           color: { lightning: '#fff19a', shoes: '#b6ffd0' }[b.kind] || '#e0f4ff' });
+                           color: { lightning: '#fff19a', shoes: '#b6ffd0', skull: '#b9a6d6' }[b.kind] || '#e0f4ff' });
         }
         break;
       }
@@ -1304,6 +1387,8 @@
       q.life--;
     }
     particles = particles.filter(q => q.life > 0);
+    for (const d of puddles) d.life--;
+    puddles = puddles.filter(d => d.life > 0);
   }
 
   // ---------- Drawing ----------
@@ -1393,6 +1478,36 @@
     ctx.restore();
   }
 
+  // Skull icon centered on (x, y), about 22px tall
+  function drawSkull(x, y) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = '#f2efe6';
+    ctx.strokeStyle = '#2a1d33';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();                              // cranium + jaw
+    ctx.arc(0, -3, 9, Math.PI * 0.85, Math.PI * 2.15);
+    ctx.lineTo(5, 9);
+    ctx.lineTo(-5, 9);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#2a1d33';
+    for (const ex of [-3.8, 3.8]) {                // eye sockets
+      ctx.beginPath();
+      ctx.ellipse(ex, -2, 2.8, 3.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.beginPath();                              // nose
+    ctx.moveTo(0, 2.5); ctx.lineTo(-1.5, 5); ctx.lineTo(1.5, 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();                              // teeth
+    for (const tx of [-2.5, 0, 2.5]) { ctx.moveTo(tx, 6.5); ctx.lineTo(tx, 9); }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   // Crackling arcs around a player's body
   function drawSparks(p, count) {
     ctx.save();
@@ -1415,7 +1530,7 @@
   // Draws the stick figure with its feet at (0,0), body pointing up (negative y).
   function drawFigure(p, pose) {
     const f = p.facing;
-    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb' && pose !== 'shock' && pose !== 'roll';
+    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb' && pose !== 'shock' && pose !== 'roll' && pose !== 'melt';
     const seg = (pts) => {
       ctx.beginPath();
       ctx.moveTo(pts[0], pts[1]);
@@ -1477,7 +1592,7 @@
     } else if (pose === 'shock') {                     // stiff, limbs splayed
       legA = [-13, 0]; legB = [13, 0];
       armA = [-17, -58]; armB = [17, -58];
-    } else if (p.anim === 0) {                         // idle
+    } else if (p.anim === 0 || pose === 'melt') {      // idle
       legA = [-7, 0]; legB = [7, 0];
       armA = [-9, neckY + 16]; armB = [9, neckY + 16];
     } else {                                           // running
@@ -1525,6 +1640,30 @@
     ctx.restore();
   }
 
+  // A glossy puddle centered at (x, y) on the floor; k (0-1) is how big it has grown
+  function drawPuddle(x, y, k, color) {
+    const w = 8 + k * 26, h = 1.5 + k * 4;
+    ctx.fillStyle = color;
+    for (const [ox, oy, sw, sh] of [[0, 0.5, 1, 1], [-0.55, 0.4, 0.4, 0.7], [0.6, 0.35, 0.35, 0.6]]) {
+      ctx.beginPath();                                                             // main pool + lumpy edges
+      ctx.ellipse(x + ox * w, y - oy * h, sw * w, sh * h, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';                                      // shine
+    ctx.beginPath();
+    ctx.ellipse(x - w * 0.25, y - h * 0.75, w * 0.25, h * 0.25, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawPuddles() {
+    for (const d of puddles) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, d.life / 40);    // fades out at the end
+      drawPuddle(d.x, d.y, 1, d.color);
+      ctx.restore();
+    }
+  }
+
   function drawPlayer(p) {
     let cx = centerX(p);
     const foot = p.y + p.h;
@@ -1550,7 +1689,21 @@
     ctx.lineJoin = 'round';
 
     let tagY = p.y - 6;
-    if (p.state === 'shocked') {
+    if (p.state === 'melting') {
+      // sink and spread from the feet up while a puddle grows underneath
+      const k = 1 - p.meltTimer / MELT_FRAMES;           // 0 -> 1
+      ctx.save();
+      ctx.shadowBlur = 0;
+      drawPuddle(cx, foot, k, color);
+      ctx.restore();
+      if (k < 0.9) {
+        ctx.translate(cx, foot);
+        ctx.scale(1 + k * 0.8, Math.max(0.05, 1 - k * 1.05));
+        ctx.globalAlpha *= 1 - k * 0.6;
+        drawFigure(p, 'melt');
+      }
+      tagY = foot - (1 - k) * STAND_H - 6;
+    } else if (p.state === 'shocked') {
       ctx.translate(cx, foot);
       drawFigure(p, 'shock');
     } else if (p.state === 'tumble') {
@@ -1611,6 +1764,7 @@
         gun:       ['rgba(180,225,255,0.35)', 'rgba(120,190,255,0.55)'],
         lightning: ['rgba(255,240,150,0.35)', 'rgba(255,210,60,0.55)'],
         shoes:     ['rgba(170,255,200,0.35)', 'rgba(60,200,120,0.55)'],
+        skull:     ['rgba(120,90,150,0.45)', 'rgba(40,20,60,0.7)'],
       }[b.kind];
       const g = ctx.createRadialGradient(-6, -6, 2, 0, 0, b.r);
       g.addColorStop(0, 'rgba(255,255,255,0.85)');
@@ -1623,7 +1777,8 @@
       ctx.strokeStyle = 'rgba(255,255,255,0.9)';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      if (b.kind === 'lightning') drawBolt(0, 0, 1.1);
+      if (b.kind === 'skull') drawSkull(0, 0);
+      else if (b.kind === 'lightning') drawBolt(0, 0, 1.1);
       else if (b.kind === 'shoes') drawShoe(1, 6, 1, 1.05);
       else drawGun(-9, 3, 1, 1.1);
       ctx.restore();
@@ -1727,11 +1882,12 @@
     line('• Crouch + jump drops you down through a platform.');
     line('• Press jump at a ladder to climb it; press crouch on top of one to climb down.');
     line('• Running into a crouching player trips you, and standing shots fly over them.');
-    line('• Crouch while running to roll: a roll trips any standing player it hits.');
+    line('• Crouch while running to roll: a roll trips standing players and flips over crouched ones.');
 
     heading('Power-up bubbles');
-    line('• Gun: 3 shots that knock a rival over.');
+    line('• Gun: 3 shots. A hit counts as a fall and sends a rival back to their start.');
     line(`• Lightning: for ${ELECTRIC_FRAMES / 60} seconds, one touch shocks a rival and costs them a fall.`);
+    line('• Skull: avoid it! Touching one costs a life and sends you back to your start.');
     line(`• Shoes: an extra jump in mid-air, ${SHOE_JUMPS} times. They turn yellow with 2 left, red with 1.`);
 
     ctx.textAlign = 'center';
@@ -1950,6 +2106,7 @@
     drawBackground();
     drawLadders();
     drawPlatforms();
+    drawPuddles();
     drawBubbles();
     live().forEach(drawPlayer);
     drawBullets();
