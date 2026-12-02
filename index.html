@@ -51,7 +51,7 @@
   // What each bubble holds (shares of all bubbles; the total number of bubbles is unchanged)
   const POWERUP_WEIGHTS = { gun: 0.45, lightning: 0.30, shoes: 0.25 };
   const AIR_JUMP_V = -11.5;     // jump shoes: the mid-air jump is a little weaker than a normal one
-  const ELECTRIC_FRAMES = 600;  // 10 seconds of being electric
+  const ELECTRIC_FRAMES = 300;  // 5 seconds of being electric
   const SHOCK_FRAMES = 50;      // how long a shocked player fries before respawning
   const SPAWN_SAFE = 90;        // 1.5 s of shock immunity after respawning
 
@@ -86,7 +86,7 @@
     let y = SPAWN_Y;
     for (;;) {
       y -= Math.random() < 0.35 ? rand(135, 170) : rand(78, 100);
-      if (y < 90) break;
+      if (y < 120) break;   // keep the top row clear of the HUD panels
       const n = 2 + Math.floor(Math.random() * 3);
       const slot = W / n;
       for (let i = 0; i < n; i++) {
@@ -196,7 +196,7 @@
       { x: 630, y: 350, w: 160, h: PLAT_H }, { x: 400, y: 285, w: 160, h: PLAT_H },
       { x: 40, y: 230, w: 150, h: PLAT_H },  { x: 770, y: 230, w: 150, h: PLAT_H },
       { x: 220, y: 160, w: 130, h: PLAT_H }, { x: 610, y: 160, w: 130, h: PLAT_H },
-      { x: 405, y: 95, w: 150, h: PLAT_H },
+      { x: 405, y: 120, w: 150, h: PLAT_H },
     ] };
   }
 
@@ -220,10 +220,12 @@
                      'ShiftLeft','ShiftRight','Space'];
   addEventListener('keydown', e => {
     // Block browser shortcuts like Ctrl+D (bookmark), Ctrl+S (save), Ctrl+A.
-    if (GAME_KEYS.includes(e.code) || e.ctrlKey) e.preventDefault();
+    // Only Ctrl + a game key is blocked, so reload / find / zoom still work.
+    if (GAME_KEYS.includes(e.code)) e.preventDefault();
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
-    if (e.code === 'Enter' && winner) restartMatch();
+    if (e.code === 'Escape' && helpOpen) { helpOpen = false; keys.clear(); return; }
+    if (e.code === 'Enter' && winner && !helpOpen) restartMatch();
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
   });
   addEventListener('keyup', e => keys.delete(e.code));
@@ -419,8 +421,8 @@
   const FOLK_ROOTS = [50, 43, 50, 45, 50, 43, 45, 50];      // D, G, D, A, D, G, A, D
   const FOLK_THIRD = [4, 4, 4, 4, 4, 4, 4, 4];              // all major chords
 
-  // Song 3 "Metal": 160 BPM sixteenths in E minor. Distorted palm-muted
-  // power-chord chug, a lead on top, double-kick fills and crashes.
+  // Song 3 "Rock": 132 BPM in E minor. Lightly overdriven power chords
+  // (repeated notes only on the eighths), a lead on top, a steady backbeat.
   const METAL_RIFF_A = [40, 40, 40, 40, 40, 40, 43, 40, 40, 40, 40, 40, 46, 45, 43, _];
   const METAL_RIFF_B = [40, 40, 40, 40, 40, 40, 43, 40, 40, 40, 40, 40, 47, 46, 45, 43];
   const METAL_RIFF_C = [40, 40, 40, 40, 48, _, 48, 48, 47, _, 47, 47, 46, 45, 43, 41];
@@ -459,21 +461,22 @@
         if (pos === 3) drum('tom', t, 0.6);
         if (pos === 2 || pos === 5) drum('hat', t, 0.6);
       } },
-    { name: 'Metal', stepSec: 60 / 160 / 4, length: 128, step(i, t, s) {
+    { name: 'Rock', stepSec: 60 / 132 / 4, length: 128, step(i, t, s) {
         const bar = Math.floor(i / 16), pos = i % 16;
         const r = METAL_RIFF[i];
-        if (r !== null) {                       // palm-muted power chord: root + fifth
-          tone('sawtooth', midiHz(r), t, s * 0.75, 0.11, guitarBus);
-          tone('sawtooth', midiHz(r + 7), t, s * 0.75, 0.08, guitarBus);
+        const prev = METAL_RIFF[(i + METAL_RIFF.length - 1) % METAL_RIFF.length];
+        // power chord: root + fifth. Repeated notes only on the eighths, so the chug is half as busy.
+        if (r !== null && (pos % 2 === 0 || r !== prev)) {
+          tone('sawtooth', midiHz(r), t, s * 1.4, 0.07, guitarBus);
+          tone('sawtooth', midiHz(r + 7), t, s * 1.4, 0.05, guitarBus);
         }
         const li = i % METAL_LEAD.length;
         const n = METAL_LEAD[li];
-        if (n !== null) tone('square', midiHz(n), t, s * holdLen(METAL_LEAD, li, 4) * 0.9, 0.06);
-        const doubleKick = bar === 3 || bar === 7;
-        if (doubleKick || pos % 2 === 0) drum('kick', t, doubleKick ? 0.8 : 1);
-        if (pos === 4 || pos === 12) drum('snare', t, 1.2);
-        if (pos === 0 && (bar === 0 || bar === 4)) drum('crash', t);
-        else if (pos % 4 === 2) drum('hat', t);
+        if (n !== null) tone('square', midiHz(n), t, s * holdLen(METAL_LEAD, li, 4) * 0.9, 0.05);
+        if (pos === 0 || pos === 8 || pos === 10) drum('kick', t, 0.8);
+        if (pos === 4 || pos === 12) drum('snare', t, 0.9);
+        if (pos === 0 && (bar === 0 || bar === 4)) drum('crash', t, 0.6);
+        else if (pos % 4 === 2) drum('hat', t, 0.8);
       } },
   ];
 
@@ -581,17 +584,17 @@
     fadeOutMusic();
     musicGain = audioCtx.createGain();
     musicGain.connect(musicOut);
-    // Distortion bus for the metal guitar
+    // Light overdrive bus for the rock guitar
     const shaper = audioCtx.createWaveShaper();
     const curve = new Float32Array(1024);
     for (let i = 0; i < curve.length; i++) {
       const x = (i / (curve.length - 1)) * 2 - 1;
-      curve[i] = Math.tanh(x * 6);
+      curve[i] = Math.tanh(x * 2.5);
     }
     shaper.curve = curve;
     const tame = audioCtx.createBiquadFilter();
     tame.type = 'lowpass';
-    tame.frequency.value = 2800;
+    tame.frequency.value = 1600;
     shaper.connect(tame).connect(musicGain);
     guitarBus = shaper;
     musicStep = 0;
@@ -631,8 +634,13 @@
     { n: 2, x: W - 140, y: 8, w: 40, h: 32 },
     { n: 3, x: W - 98,  y: 8, w: 40, h: 32 },
   ];
+  // "?" button: opens the controls and rules screen (the game pauses while it's open)
+  const HELP_BTN = { x: W - 188, y: 8, w: 40, h: 32 };
+  let helpOpen = false;
   canvas.addEventListener('click', e => {
     const pt = canvasPoint(e);
+    if (helpOpen) { helpOpen = false; return; }   // any click closes the help screen
+    if (inRect(pt, HELP_BTN)) { helpOpen = true; keys.clear(); return; }
     if (onMusicBtn(pt)) { cycleMusic(); return; }
     unlockAudio();
     if (inRect(pt, RESET_BTN)) clickReset();
@@ -641,7 +649,8 @@
   });
   canvas.addEventListener('mousemove', e => {
     const pt = canvasPoint(e);
-    const hot = onMusicBtn(pt) || inRect(pt, RESET_BTN) || COUNT_BTNS.some(b => inRect(pt, b));
+    const hot = helpOpen || inRect(pt, HELP_BTN) || onMusicBtn(pt) || inRect(pt, RESET_BTN) ||
+                COUNT_BTNS.some(b => inRect(pt, b));
     canvas.style.cursor = hot ? 'pointer' : 'default';
   });
 
@@ -1547,23 +1556,91 @@
   }
 
   function drawHud() {
-    const three = players.length === 3;
-    ctx.font = (three ? '11px' : '12px') + ' system-ui, sans-serif';
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.textAlign = 'left';
-    ctx.fillText(three ? 'P1  A/D move · W jump · S crouch · L-Shift shoot'
-                       : 'P1  A/D move · W jump/climb · S crouch · L-Shift shoot', 12, H - 10);
-    ctx.textAlign = 'right';
-    ctx.fillText(three ? 'P2  ←/→ move · ↑ jump · ↓ crouch · R-Shift shoot'
-                       : 'P2  ←/→ move · ↑ jump/climb · ↓ crouch · R-Shift shoot', W - 12, H - 10);
-    ctx.textAlign = 'center';
-    if (three) ctx.fillText('P3  J/L move · I jump · K crouch · H shoot', W / 2, H - 10);
-    ctx.font = '12px system-ui, sans-serif';
-    ctx.fillText('Bubbles: gun = 3 shots (crouch to dodge) · lightning = one touch shocks a rival · shoes = an extra jump in mid-air · Hold jump to climb', W / 2, H - 28);
     drawScoreboard();
+    drawHelpButton();
     drawMusicButton();
     drawPlayerCount();
     drawTally();
+  }
+
+  function drawHelpButton() {
+    const b = HELP_BTN;
+    ctx.save();
+    ctx.fillStyle = helpOpen ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('?', b.x + b.w / 2, b.y + b.h / 2 + 7);
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillText('Help', b.x + b.w / 2, b.y + b.h + 11);
+    ctx.restore();
+  }
+
+  // Controls and rules, shown over a paused game
+  function drawHelp() {
+    if (!helpOpen) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(0, 0, W, H);
+    const px = 110, py = 50, pw = W - 220, ph = H - 100;
+    ctx.fillStyle = 'rgba(20,24,30,0.95)';
+    roundRect(px, py, pw, ph, 14);
+    ctx.fill();
+
+    const lx = px + 30;
+    let y = py + 42;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.fillText('How to play', lx, y);
+
+    const heading = text => {
+      y += 32;
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.fillStyle = '#ffd400';
+      ctx.fillText(text.toUpperCase(), lx, y);
+    };
+    const line = (text, color = '#e8e8e8', label = null) => {
+      y += 21;
+      ctx.font = '14px system-ui, sans-serif';
+      let x = lx;
+      if (label) {
+        ctx.font = 'bold 14px system-ui, sans-serif';
+        ctx.fillStyle = color;
+        ctx.fillText(label, x, y);
+        x += 36;
+        ctx.font = '14px system-ui, sans-serif';
+        color = '#e8e8e8';
+      }
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+    };
+
+    heading('Controls');
+    line('A / D move  ·  W jump / climb  ·  S crouch  ·  Left Shift shoot', allPlayers[0].light, 'P1');
+    line('← / → move  ·  ↑ jump / climb  ·  ↓ crouch  ·  Right Shift shoot', allPlayers[1].light, 'P2');
+    line('J / L move  ·  I jump / climb  ·  K crouch  ·  H shoot', allPlayers[2].light, 'P3');
+
+    heading('Rules');
+    line(`• Fall off the bottom ${MAX_FALLS} times and you're out. The last player left wins.`);
+    line('• Crouch + jump drops you down through a platform.');
+    line('• Press jump at a ladder to climb it; press crouch on top of one to climb down.');
+    line('• Running into a crouching player trips you, and standing shots fly over them.');
+
+    heading('Power-up bubbles');
+    line('• Gun: 3 shots that knock a rival over.');
+    line(`• Lightning: for ${ELECTRIC_FRAMES / 60} seconds, one touch shocks a rival and costs them a fall.`);
+    line('• Shoes: one extra jump in mid-air.');
+
+    ctx.textAlign = 'center';
+    ctx.font = '13px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText('M changes the music  ·  Enter starts a new match after a win  ·  Click or press Esc to close',
+                 W / 2, py + ph - 20);
+    ctx.restore();
   }
 
   // Top-left: all-time wins / losses per player, plus the reset button
@@ -1752,6 +1829,7 @@
   function frame(now) {
     acc += Math.min(100, now - last);
     last = now;
+    if (helpOpen) acc = 0;              // paused while the help screen is open
     while (acc >= STEP) {
       const field = live();
       field.forEach(update);
@@ -1772,6 +1850,7 @@
     drawParticles();
     drawHud();
     drawGameOver();
+    drawHelp();
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
