@@ -45,12 +45,16 @@
   const BUMP_STUN = 12;       // frames of reduced control after a bump
   const DOWN_FRAMES = 50;     // frames spent lying on the ground after tripping / being shot
   const CLIMB_SPEED = 3;
+  const ROLL_FRAMES = 11;       // crouching while running forward = a roll this long
+  const ROLL_SPEED = 7;
+  const ROLL_MIN_SPEED = 3;     // must be running at least this fast to roll
   const BULLET_SPEED = 12;
   const GUN_SHOTS = 3;
   const MAX_FALLS = 5;
   // What each bubble holds (shares of all bubbles; the total number of bubbles is unchanged)
   const POWERUP_WEIGHTS = { gun: 0.45, lightning: 0.30, shoes: 0.25 };
   const AIR_JUMP_V = -11.5;     // jump shoes: the mid-air jump is a little weaker than a normal one
+  const SHOE_JUMPS = 5;         // jump shoes wear out after this many air jumps
   const ELECTRIC_FRAMES = 300;  // 5 seconds of being electric
   const SHOCK_FRAMES = 50;      // how long a shocked player fries before respawning
   const SPAWN_SAFE = 90;        // 1.5 s of shock immunity after respawning
@@ -69,7 +73,7 @@
   const MAX_JUMP_RISE = 110;    // conservative: real jump is ~130px
 
   // The first `starts` platforms are the start platforms, in player order.
-  function buildCandidate(starts) {
+  function buildCandidate(starts, wide) {
     const plats = [];
     const lw = rand(130, 180), rw = rand(130, 180);
     plats.push({ x: rand(15, 70), y: SPAWN_Y, w: lw, h: PLAT_H });             // P1 start
@@ -83,10 +87,21 @@
     }
     // Rows of 2-4 platforms climbing toward the top. Some row gaps are too tall
     // to jump; those get ladders.
-    let y = SPAWN_Y;
-    for (;;) {
+    const rowYs = [];
+    for (let y = SPAWN_Y; ;) {
       y -= Math.random() < 0.35 ? rand(135, 170) : rand(78, 100);
       if (y < 120) break;   // keep the top row clear of the HUD panels
+      rowYs.push(y);
+    }
+    // With `wide`, one random row is a single platform at least half the field wide
+    const wideRow = wide ? Math.floor(Math.random() * rowYs.length) : -1;
+    for (let r = 0; r < rowYs.length; r++) {
+      const y = rowYs[r];
+      if (r === wideRow) {
+        const w = Math.ceil(rand(W * 0.5, W * 0.65));
+        plats.push({ x: rand(20, W - w - 20), y, w, h: PLAT_H });
+        continue;
+      }
       const n = 2 + Math.floor(Math.random() * 3);
       const slot = W / n;
       for (let i = 0; i < n; i++) {
@@ -184,8 +199,11 @@
   }
 
   function generateLevel(starts) {
+    // 75% of levels get a platform at least half the field wide. Decided once per
+    // level so rejected candidates can't skew the odds.
+    const wide = Math.random() < 0.75;
     for (let tries = 0; tries < 500; tries++) {
-      const plats = buildCandidate(starts);
+      const plats = buildCandidate(starts, wide);
       const lads = addLadders(plats, starts);
       if (lads) return { plats, lads };
     }
@@ -225,7 +243,7 @@
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
     if (e.code === 'Escape' && helpOpen) { helpOpen = false; keys.clear(); return; }
-    if (e.code === 'Enter' && winner && !helpOpen) restartMatch();
+    if (e.code === 'Enter' && matchOver() && !helpOpen) restartMatch();
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
   });
   addEventListener('keyup', e => keys.delete(e.code));
@@ -656,7 +674,14 @@
 
   // ---------- Match / score ----------
   // Elimination: falling in 5 times knocks you out; the last player left wins.
-  let winner = null;   // set to the winning player when only one is left
+  // If the last players left are all knocked out within TIE_WINDOW frames of
+  // each other, the match is a tie between them.
+  const TIE_WINDOW = 30;   // half a second
+  let winner = null;       // set to the winning player when only one is left
+  let tied = null;         // or, after a tie, the players who tied
+  let finalists = null;    // players still in when the last-but-one went out
+  let pendingEnd = 0;      // frames left before the result is declared
+  const matchOver = () => !!(winner || tied);
 
   // All-time tally of match wins and losses per player, saved in the browser.
   // The winner of a match gets a win; everyone else in that match gets a loss.
@@ -695,20 +720,46 @@
     p.falls++;
     if (zapped) playZap(0.8);
     playScream();
-    if (p.falls >= MAX_FALLS && !p.out && !winner) {
+    if (p.falls >= MAX_FALLS && !p.out && !matchOver()) {
       p.out = true;                         // finishes falling / frying, then leaves the field
       const left = players.filter(o => !o.out);
-      if (left.length === 1) {
-        winner = left[0];
-        for (const o of players) tally[o.name][o === winner ? 'w' : 'l']++;
-        saveTally();
-        keys.clear();
+      if (left.length === 1 && !pendingEnd) {
+        // One player left: give them a moment in case they go out too (a tie)
+        finalists = [p, left[0]];
+        pendingEnd = TIE_WINDOW;
+      } else if (left.length === 0) {
+        if (!finalists) finalists = [p];
+        endMatch();
       }
     }
   }
 
+  // Called once per physics step: declares the result when the tie window runs out
+  function tickMatch() {
+    if (pendingEnd > 0 && --pendingEnd === 0 && !matchOver()) endMatch();
+  }
+
+  // A win if one player is left; a tie between the finalists if nobody is.
+  // Tied players get neither a win nor a loss; everyone else in the match gets a loss.
+  function endMatch() {
+    pendingEnd = 0;
+    const left = players.filter(o => !o.out);
+    if (left.length === 1) {
+      winner = left[0];
+      for (const o of players) tally[o.name][o === winner ? 'w' : 'l']++;
+    } else {
+      tied = finalists;
+      for (const o of players) if (!tied.includes(o)) tally[o.name].l++;
+    }
+    saveTally();
+    keys.clear();
+  }
+
   function restartMatch() {
     winner = null;
+    tied = null;
+    finalists = null;
+    pendingEnd = 0;
     for (const p of players) { p.falls = 0; p.out = false; p.removed = false; }
     newLevel();
   }
@@ -746,13 +797,14 @@
       jumpHeld: false, downHeld: false, useHeld: false,
       dropTimer: 0, anim: 0,
       crouch: false, stun: 0,
+      roll: 0, rollDir: 1, rollAngle: 0,
       climbing: null, climbAnim: 0,
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
       ammo: 0,
       electric: 0, shockTimer: 0, safe: 0,
-      shoes: false, airJumpUsed: false,
+      shoes: 0, airJumpUsed: false,     // shoes = air jumps left (0 = no shoes)
     };
   }
   function respawn(p) {
@@ -764,6 +816,7 @@
     p.onGround = true;
     p.state = 'normal';
     p.stun = 0;
+    p.roll = 0;
     p.angle = 0;
     p.facing = p.spawnFacing;
     p.falling = false;
@@ -771,7 +824,7 @@
     p.ammo = 0;               // falling in loses your gun...
     p.electric = 0;           // ...and your charge
     p.safe = SPAWN_SAFE;
-    p.shoes = false;          // ...and your jump shoes
+    p.shoes = 0;              // ...and your jump shoes
     p.airJumpUsed = false;
   }
 
@@ -818,6 +871,7 @@
   }
 
   function startClimb(p, l) {
+    p.roll = 0;
     setCrouch(p, false);
     p.airJumpUsed = false;      // grabbing a ladder counts as touching down
     p.climbing = l;
@@ -849,7 +903,7 @@
   }
 
   function fire(p) {
-    if (p.ammo <= 0 || p.climbing) return;
+    if (p.ammo <= 0 || p.climbing || p.roll > 0) return;
     const foot = p.y + p.h;
     // Standing shots fly at chest height, above a crouching player's head.
     const y = p.crouch ? foot - 20 : foot - 40;
@@ -865,7 +919,7 @@
 
   function update(p) {
     const c = p.controls;
-    const on = code => !winner && keys.has(code);   // controls freeze after the match ends
+    const on = code => !matchOver() && keys.has(code);   // controls freeze after the match ends
     const left = on(c.left), right = on(c.right);
     const jump = on(c.jump), down = on(c.down), use = on(c.use);
     const jumpPressed = jump && !p.jumpHeld;
@@ -901,15 +955,30 @@
         return;
       }
 
-      // Crouch (only while standing on something)
-      setCrouch(p, down && p.onGround);
-
       const input = (right ? 1 : 0) - (left ? 1 : 0);
-      if (input !== 0 && p.stun === 0) p.facing = input;
+
+      // Roll: crouching while running forward
+      if (p.roll === 0 && downPressed && p.onGround && p.stun === 0 && input !== 0 &&
+          Math.sign(p.vx) === input && Math.abs(p.vx) > ROLL_MIN_SPEED) {
+        p.roll = ROLL_FRAMES;
+        p.rollDir = input;
+        p.rollAngle = 0;
+      }
+      if (p.roll > 0 && !p.onGround) p.roll = 0;   // rolled off an edge
+
+      // Crouch (only while standing on something); a roll is a crouch too
+      setCrouch(p, (down && p.onGround) || p.roll > 0);
+
+      if (input !== 0 && p.stun === 0 && p.roll === 0) p.facing = input;
       const dir = (p.crouch || p.stun > 0) ? 0 : input;
 
       // Horizontal movement
-      if (dir !== 0) {
+      if (p.roll > 0) {
+        // fast at first, easing off; one full somersault over the roll
+        p.vx = p.rollDir * ROLL_SPEED * (0.6 + 0.4 * p.roll / ROLL_FRAMES);
+        p.rollAngle += p.rollDir * 2 * Math.PI / ROLL_FRAMES;
+        p.roll--;
+      } else if (dir !== 0) {
         p.vx += dir * (p.onGround ? RUN_ACCEL : AIR_ACCEL);
       } else if (p.onGround) {
         p.vx *= p.stun > 0 ? 0.9 : FRICTION;
@@ -917,7 +986,7 @@
       } else {
         p.vx *= 0.97;
       }
-      const maxSpeed = p.stun > 0 ? 12 : MAX_RUN;
+      const maxSpeed = p.stun > 0 ? 12 : p.roll > 0 ? ROLL_SPEED : MAX_RUN;
       p.vx = Math.max(-maxSpeed, Math.min(maxSpeed, p.vx));
       if (p.stun > 0) p.stun--;
 
@@ -925,7 +994,10 @@
       if (jumpPressed) p.jumpBuf = JUMP_BUFFER;
       if (p.onGround) { p.coyote = COYOTE_FRAMES; p.airJumpUsed = false; }
       if (p.jumpBuf > 0 && p.coyote > 0 && p.stun === 0) {
-        if (p.crouch && platformUnder(p)) {
+        if (p.roll > 0) {
+          p.vy = JUMP_V;          // jumping out of a roll keeps its speed
+          p.roll = 0;
+        } else if (p.crouch && platformUnder(p)) {
           p.dropTimer = 12;       // crouch + jump = drop through
         } else {
           p.vy = JUMP_V;
@@ -935,9 +1007,11 @@
         p.coyote = 0;
         p.onGround = false;
       } else if (jumpPressed && p.shoes && !p.airJumpUsed && !p.onGround && p.stun === 0) {
-        // Jump shoes: one extra jump in mid-air each time you leave a platform
+        // Jump shoes: one extra jump in mid-air each time you leave a platform,
+        // until the shoes run out of jumps
         p.vy = AIR_JUMP_V;
         p.airJumpUsed = true;
+        p.shoes--;
         p.jumpBuf = 0;
         playBoing();
         for (let i = 0; i < 10; i++) {
@@ -1032,6 +1106,7 @@
     p.onGround = false;
     p.angle = 0;
     p.climbing = null;
+    p.roll = 0;
     setCrouch(p, false);
   }
 
@@ -1042,6 +1117,7 @@
     victim.state = 'shocked';
     victim.shockTimer = SHOCK_FRAMES;
     victim.climbing = null;
+    victim.roll = 0;
     victim.vx = victim.vy = 0;
     victim.falling = true;           // so the fall below doesn't count twice
     onFall(victim, true);
@@ -1081,16 +1157,29 @@
 
     let dir = Math.sign(centerX(b) - centerX(a)) || Math.sign(a.vx - b.vx) || 1;
 
-    if (a.crouch && b.crouch) {         // two crouchers just nudge apart
+    if (a.roll > 0 && b.roll > 0) {     // two rollers bounce back off each other, one roll's distance
+      separate(a, b, dir);
+      for (const [p, away] of [[a, -dir], [b, dir]]) {
+        p.roll = ROLL_FRAMES;
+        p.rollDir = away;
+        p.vx = away * ROLL_SPEED;
+      }
+      return;
+    }
+    if (a.crouch && b.crouch) {         // two crouchers just nudge apart (a roll into one stops)
+      a.roll = b.roll = 0;
       separate(a, b, dir);
       a.vx = b.vx = 0;
       return;
     }
-    if (a.crouch || b.crouch) {         // crouched player can't be bumped: the other trips over
+    // Crouched or rolling player can't be bumped: the other trips over them
+    if (a.crouch || b.crouch) {
       const croucher = a.crouch ? a : b;
       const other = a.crouch ? b : a;
-      croucher.vx = 0;
-      knockOver(other, Math.sign(centerX(croucher) - centerX(other)) || other.facing, 5, -8);
+      const rolling = croucher.roll > 0;
+      if (!rolling) croucher.vx = 0;   // a roller keeps rolling
+      // a roll knocks them 50% further than tripping over a still croucher
+      knockOver(other, Math.sign(centerX(croucher) - centerX(other)) || other.facing, rolling ? 7.5 : 5, -8);
       return;
     }
 
@@ -1163,7 +1252,7 @@
   }
 
   function updateBubbles() {
-    if (!winner && --bubbleTimer <= 0) {
+    if (!matchOver() && --bubbleTimer <= 0) {
       if (bubbles.length < 2) spawnBubble();
       bubbleTimer = Math.round(rand(300, 600));   // every 5-10 seconds
     }
@@ -1186,7 +1275,7 @@
           p.electric = ELECTRIC_FRAMES;
           playZap(0.3);
         } else if (b.kind === 'shoes') {
-          p.shoes = true;
+          p.shoes = SHOE_JUMPS;
           p.airJumpUsed = false;
           playBoing();
         } else {
@@ -1326,7 +1415,7 @@
   // Draws the stick figure with its feet at (0,0), body pointing up (negative y).
   function drawFigure(p, pose) {
     const f = p.facing;
-    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb' && pose !== 'shock';
+    const armed = p.ammo > 0 && pose !== 'lying' && pose !== 'climb' && pose !== 'shock' && pose !== 'roll';
     const seg = (pts) => {
       ctx.beginPath();
       ctx.moveTo(pts[0], pts[1]);
@@ -1337,14 +1426,16 @@
       ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.arc(x + f * 4, y - 1, 1.8, 0, Math.PI * 2); ctx.fill();
     };
-    // Jump shoes on both feet; they dim once the air jump has been used
+    // Jump shoes on both feet; they dim once the air jump has been used,
+    // and turn yellow with 2 jumps left and red with 1 left
     const shoes = (a, b) => {
       if (!p.shoes) return;
       const ready = !p.airJumpUsed || p.onGround;
-      for (const [x, y] of [a, b]) drawShoe(x + f * 2, y - 1, f, 0.55, ready);
+      const color = p.shoes === 1 ? '#ff3b30' : p.shoes === 2 ? '#ffd400' : '#00c2f0';
+      for (const [x, y] of [a, b]) drawShoe(x + f * 2, y - 1, f, 0.55, ready, color);
     };
 
-    if (pose === 'crouch') {
+    if (pose === 'crouch' || pose === 'roll') {
       head(f * 5, -27);
       seg([f * 3, -18, -f * 3, -8]);                  // body
       seg([-f * 3, -8, f * 7, -14, f * 6, 0]);        // front leg
@@ -1407,20 +1498,21 @@
   }
 
   // Winged boot; (x, y) is the sole, toe pointing in direction f
-  function drawShoe(x, y, f, scale = 1, bright = true) {
+  function drawShoe(x, y, f, scale = 1, bright = true, color = '#00c2f0') {
     ctx.save();
     ctx.translate(x, y);
     ctx.scale(f * scale, scale);
     ctx.shadowBlur = 0;
+    if (!bright) ctx.globalAlpha *= 0.5;    // dimmed, but keeps its color
     // wing behind the heel
-    ctx.fillStyle = bright ? '#ffffff' : 'rgba(255,255,255,0.5)';
+    ctx.fillStyle = '#ffffff';
     ctx.beginPath();
     ctx.moveTo(-6, -9); ctx.lineTo(-15, -14); ctx.lineTo(-12, -10);
     ctx.lineTo(-16, -9); ctx.lineTo(-12, -6); ctx.lineTo(-15, -4); ctx.lineTo(-6, -4);
     ctx.closePath();
     ctx.fill();
     // boot
-    ctx.fillStyle = bright ? '#00c2f0' : '#6f8d99';
+    ctx.fillStyle = color;
     ctx.strokeStyle = '#0b3a4a';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -1471,6 +1563,12 @@
       ctx.rotate(p.fallDir * Math.PI / 2);
       drawFigure(p, 'lying');
       tagY = foot - 28;
+    } else if (p.roll > 0) {            // tucked up and spinning around the body's middle
+      ctx.translate(cx, foot - CROUCH_H / 2);
+      ctx.rotate(p.rollAngle);
+      ctx.translate(0, CROUCH_H / 2);
+      drawFigure(p, 'roll');
+      tagY = foot - CROUCH_H - 6;
     } else {
       ctx.translate(cx, foot);
       const pose = p.climbing ? 'climb' : p.crouch ? 'crouch' : (p.onGround ? 'ground' : 'air');
@@ -1629,11 +1727,12 @@
     line('• Crouch + jump drops you down through a platform.');
     line('• Press jump at a ladder to climb it; press crouch on top of one to climb down.');
     line('• Running into a crouching player trips you, and standing shots fly over them.');
+    line('• Crouch while running to roll: a roll trips any standing player it hits.');
 
     heading('Power-up bubbles');
     line('• Gun: 3 shots that knock a rival over.');
     line(`• Lightning: for ${ELECTRIC_FRAMES / 60} seconds, one touch shocks a rival and costs them a fall.`);
-    line('• Shoes: one extra jump in mid-air.');
+    line(`• Shoes: an extra jump in mid-air, ${SHOE_JUMPS} times. They turn yellow with 2 left, red with 1.`);
 
     ctx.textAlign = 'center';
     ctx.font = '13px system-ui, sans-serif';
@@ -1801,21 +1900,27 @@
   }
 
   function drawGameOver() {
-    if (!winner) return;
+    if (!matchOver()) return;
     ctx.fillStyle = 'rgba(0,0,0,0.55)';
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = 'center';
     ctx.font = 'bold 64px system-ui, sans-serif';
-    ctx.fillStyle = winner.color;
+    ctx.fillStyle = winner ? winner.color : '#ffd400';
     ctx.strokeStyle = '#fff';
     ctx.lineWidth = 3;
-    ctx.strokeText(`${winner.name} WINS!`, W / 2, H / 2 - 10);
-    ctx.fillText(`${winner.name} WINS!`, W / 2, H / 2 - 10);
+    const title = winner ? `${winner.name} WINS!` : "IT'S A TIE!";
+    ctx.strokeText(title, W / 2, H / 2 - 10);
+    ctx.fillText(title, W / 2, H / 2 - 10);
     ctx.font = '22px system-ui, sans-serif';
     ctx.fillStyle = '#fff';
-    const losers = players.filter(p => p !== winner);
-    ctx.fillText(losers.length === 1 ? `${losers[0].name} fell in ${MAX_FALLS} times` : 'Last one standing!',
-                 W / 2, H / 2 + 30);
+    let sub;
+    if (tied) {
+      sub = `${tied.map(p => p.name).join(' and ')} went out together`;
+    } else {
+      const losers = players.filter(p => p !== winner);
+      sub = losers.length === 1 ? `${losers[0].name} fell in ${MAX_FALLS} times` : 'Last one standing!';
+    }
+    ctx.fillText(sub, W / 2, H / 2 + 30);
     ctx.font = '16px system-ui, sans-serif';
     const record = players.map(p => `${p.name} ${tally[p.name].w}–${tally[p.name].l}`).join('   ·   ');
     ctx.fillText(`All-time W–L:   ${record}`, W / 2, H / 2 + 58);
@@ -1839,6 +1944,7 @@
       updateBullets();
       updateBubbles();
       updateParticles();
+      tickMatch();
       acc -= STEP;
     }
     drawBackground();
