@@ -81,7 +81,11 @@
     const lw = rand(130, 180), rw = rand(130, 180);
     plats.push({ x: rand(15, 70), y: SPAWN_Y, w: lw, h: PLAT_H });             // P1 start
     plats.push({ x: W - rand(15, 70) - rw, y: SPAWN_Y, w: rw, h: PLAT_H });    // P2 start
-    if (starts === 3) {                                                         // P3 start, bottom middle
+    if (starts === 4) {                                                         // P3 / P4 starts, middle left / right
+      const w3 = rand(105, 130), w4 = rand(105, 130);
+      plats.push({ x: rand(285, 320), y: SPAWN_Y, w: w3, h: PLAT_H });
+      plats.push({ x: W - rand(285, 320) - w4, y: SPAWN_Y, w: w4, h: PLAT_H });
+    } else if (starts === 3) {                                                  // P3 start, bottom middle
       const w = rand(120, 160);
       plats.push({ x: W / 2 - w / 2 + rand(-40, 40), y: SPAWN_Y, w, h: PLAT_H });
     } else if (Math.random() < 0.5) {                                           // optional low middle platform
@@ -240,7 +244,8 @@
   const GAME_KEYS = ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',
                      'KeyW','KeyA','KeyS','KeyD',
                      'KeyI','KeyJ','KeyK','KeyL','KeyH',
-                     'ShiftLeft','ShiftRight','Space'];
+                     'ShiftLeft','ShiftRight','ControlLeft','ControlRight','Space',
+                     'Numpad4','Numpad5','Numpad6','Numpad8','Numpad0'];
   addEventListener('keydown', e => {
     // Block browser shortcuts like Ctrl+D (bookmark), Ctrl+S (save), Ctrl+A.
     // Only Ctrl + a game key is blocked, so reload / find / zoom still work.
@@ -252,7 +257,43 @@
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
   });
   addEventListener('keyup', e => keys.delete(e.code));
+  // Ctrl is a jump key, so Ctrl+W (close tab) is easy to hit by accident and browsers
+  // won't let a page block it. Ask before leaving instead.
+  addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; });
   addEventListener('blur', () => keys.clear());
+
+  // ---------- Controllers (Xbox and other standard gamepads) ----------
+  // The 1st connected controller drives P1, the 2nd P2, and so on up to P4; keyboards keep working too.
+  // Stick or D-pad moves, A or D-pad up jumps / climbs, stick up climbs ladders, stick or D-pad down crouches,
+  // B / X / RB / RT shoot, Start begins a new match after a win (or closes the help screen).
+  const PAD_DEAD = 0.5;           // stick dead zone
+  let pads = [];                  // per player slot: { left, right, jump, down, use } or undefined
+  let padStartHeld = false;
+  function readPads() {
+    const list = navigator.getGamepads ? [...navigator.getGamepads()].filter(g => g && g.connected) : [];
+    let start = false;
+    pads = list.slice(0, 4).map(g => {
+      const btn = i => !!(g.buttons[i] && g.buttons[i].pressed);
+      const ax = g.axes[0] || 0, ay = g.axes[1] || 0;
+      if (btn(9)) start = true;
+      // stick pushed mostly straight up: climbs ladders (but doesn't jump), and its
+      // sideways tilt is ignored so you don't step off the ladder by accident
+      const stickUp = -ay > PAD_DEAD && -ay > Math.abs(ax) * 1.5;
+      return {
+        left:  btn(14) || (ax < -PAD_DEAD && !stickUp),
+        right: btn(15) || (ax > PAD_DEAD && !stickUp),
+        jump:  btn(0) || btn(12),
+        climb: stickUp,
+        down:  btn(13) || (ay > PAD_DEAD && ay > Math.abs(ax) * 0.8),   // mostly-down on the stick
+        use:   btn(1) || btn(2) || btn(5) || btn(7),
+      };
+    });
+    if (start && !padStartHeld) {
+      if (helpOpen) helpOpen = false;
+      else if (matchOver()) restartMatch();
+    }
+    padStartHeld = start;
+  }
 
   // ---------- Sound ----------
   // sounds/Wilhelm_Scream.ogg — Wikimedia Commons, CC0 (public domain dedication):
@@ -652,13 +693,14 @@
   const onMusicBtn = pt => pt.x >= MUSIC_BTN.x && pt.x <= MUSIC_BTN.x + MUSIC_BTN.w &&
                            pt.y >= MUSIC_BTN.y && pt.y <= MUSIC_BTN.y + MUSIC_BTN.h;
   const inRect = (pt, b) => pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h;
-  // 2 / 3 player radio buttons, just left of the music button
+  // 2 / 3 / 4 player radio buttons, just left of the music button
   const COUNT_BTNS = [
-    { n: 2, x: W - 140, y: 8, w: 40, h: 32 },
-    { n: 3, x: W - 98,  y: 8, w: 40, h: 32 },
+    { n: 2, x: W - 182, y: 8, w: 40, h: 32 },
+    { n: 3, x: W - 140, y: 8, w: 40, h: 32 },
+    { n: 4, x: W - 98,  y: 8, w: 40, h: 32 },
   ];
   // "?" button: opens the controls and rules screen (the game pauses while it's open)
-  const HELP_BTN = { x: W - 188, y: 8, w: 40, h: 32 };
+  const HELP_BTN = { x: W - 232, y: 8, w: 40, h: 32 };
   let helpOpen = false;
   canvas.addEventListener('click', e => {
     const pt = canvasPoint(e);
@@ -691,7 +733,7 @@
   // All-time tally of match wins and losses per player, saved in the browser.
   // The winner of a match gets a win; everyone else in that match gets a loss.
   const TALLY_KEY = 'stickPlatformerTally';
-  const emptyTally = () => ({ P1: { w: 0, l: 0 }, P2: { w: 0, l: 0 }, P3: { w: 0, l: 0 } });
+  const emptyTally = () => ({ P1: { w: 0, l: 0 }, P2: { w: 0, l: 0 }, P3: { w: 0, l: 0 }, P4: { w: 0, l: 0 } });
   let tally = emptyTally();
   try {
     const saved = JSON.parse(localStorage.getItem(TALLY_KEY));
@@ -700,7 +742,7 @@
       tally.P1 = { w: saved.P1 | 0, l: saved.P2 | 0 };
       tally.P2 = { w: saved.P2 | 0, l: saved.P1 | 0 };
     } else if (saved) {
-      for (const k of ['P1', 'P2', 'P3']) {
+      for (const k of ['P1', 'P2', 'P3', 'P4']) {
         if (saved[k]) tally[k] = { w: saved[k].w | 0, l: saved[k].l | 0 };
       }
     }
@@ -779,7 +821,10 @@
   const live = () => players.filter(p => !p.removed);
 
   let playerCount = 2;
-  try { if (localStorage.getItem('stickPlatformerPlayers') === '3') playerCount = 3; } catch (e) {}
+  try {
+    const saved = localStorage.getItem('stickPlatformerPlayers');
+    if (saved === '3' || saved === '4') playerCount = +saved;
+  } catch (e) {}
 
   // Switching between 2 and 3 players starts a fresh match
   function setPlayerCount(n) {
@@ -837,15 +882,38 @@
     p.airJumpUsed = false;
   }
 
+  // Keyboard layouts, handed out in this order to the players who don't have a controller.
+  // The first three have a separate climb key; the number pad climbs with its jump key.
+  const KEY_SCHEMES = [
+    { keys: { left: 'KeyA', right: 'KeyD', down: 'KeyS', jump: 'ControlLeft', climb: 'KeyW', use: 'ShiftLeft' },
+      text: 'A / D move  ·  Left Ctrl jump  ·  W climb  ·  S crouch  ·  Left Shift shoot' },
+    { keys: { left: 'ArrowLeft', right: 'ArrowRight', down: 'ArrowDown', jump: 'ControlRight', climb: 'ArrowUp', use: 'ShiftRight' },
+      text: '← / → move  ·  Right Ctrl jump  ·  ↑ climb  ·  ↓ crouch  ·  Right Shift shoot' },
+    { keys: { left: 'KeyJ', right: 'KeyL', down: 'KeyK', jump: 'Space', climb: 'KeyI', use: 'KeyH' },
+      text: 'J / L move  ·  Space jump  ·  I climb  ·  K crouch  ·  H shoot' },
+    { keys: { left: 'Numpad4', right: 'Numpad6', down: 'Numpad5', jump: 'Numpad8', use: 'Numpad0' },
+      text: 'Numpad 4 / 6 move  ·  8 jump / climb  ·  5 crouch  ·  0 shoot' },
+  ];
+  const PAD_TEXT = 'Controller: stick / D-pad move  ·  A jump  ·  stick up climb  ·  B / X / RB shoot';
+
   const allPlayers = [
-    makePlayer('P1', '#1e5fd8', '#7fb0ff',
-      { left: 'KeyA', right: 'KeyD', down: 'KeyS', jump: 'KeyW', use: 'ShiftLeft' }, 1),
-    makePlayer('P2', '#d8341e', '#ff8a78',
-      { left: 'ArrowLeft', right: 'ArrowRight', down: 'ArrowDown', jump: 'ArrowUp', use: 'ShiftRight' }, -1),
-    makePlayer('P3', '#1f9a3c', '#7be08e',
-      { left: 'KeyJ', right: 'KeyL', down: 'KeyK', jump: 'KeyI', use: 'KeyH' }, 1),
+    makePlayer('P1', '#1e5fd8', '#7fb0ff', null, 1),
+    makePlayer('P2', '#d8341e', '#ff8a78', null, -1),
+    makePlayer('P3', '#1f9a3c', '#7be08e', null, 1),
+    makePlayer('P4', '#e07800', '#ffbe6b', null, -1),
   ];
   let players = allPlayers.slice(0, playerCount);   // players in the current match
+
+  // Controllers take P1, P2, ... in the order they connected; everyone after that
+  // gets the next keyboard layout. Re-checked every frame, so plugging in a
+  // controller mid-match works.
+  function assignInputs() {
+    let k = 0;
+    allPlayers.forEach((p, i) => {
+      p.pad = pads[i] || null;
+      p.controls = p.pad ? null : KEY_SCHEMES[k++] || null;
+    });
+  }
 
   // Power-ups, shots and effects
   let bubbles = [];
@@ -932,10 +1000,15 @@
   }
 
   function update(p) {
-    const c = p.controls;
-    const on = code => !matchOver() && keys.has(code);   // controls freeze after the match ends
-    const left = on(c.left), right = on(c.right);
-    const jump = on(c.jump), down = on(c.down), use = on(c.use);
+    const c = (p.controls && p.controls.keys) || {};       // this player's keyboard layout, if any
+    const on = code => !!code && !matchOver() && keys.has(code);   // controls freeze after the match ends
+    const pad = (!matchOver() && p.pad) || {};             // this player's controller, if any
+    const left = on(c.left) || !!pad.left, right = on(c.right) || !!pad.right;
+    const jump = on(c.jump) || !!pad.jump, down = on(c.down) || !!pad.down;
+    const use = on(c.use) || !!pad.use;
+    // Climbing: the climb key if this player has one, otherwise the jump key; on a
+    // controller, A / D-pad up climb too and stick-up only climbs
+    const climbUp = (c.climb ? on(c.climb) : on(c.jump)) || !!pad.jump || !!pad.climb;
     const jumpPressed = jump && !p.jumpHeld;
     const downPressed = down && !p.downHeld;
     const usePressed = use && !p.useHeld;
@@ -974,7 +1047,7 @@
     if (p.state === 'normal' && p.climbing) {
       // (getting off the ladder takes effect next frame, so the landing check
       // sees the player already standing on the platform)
-      climb(p, left, right, jump, down);
+      climb(p, left, right, climbUp, down);
       afterMove(p);
       return;
     }
@@ -982,7 +1055,8 @@
     if (p.state === 'normal' && !p.climbing) {
       // Ladders: pressing jump, or holding it while passing one, grabs and climbs;
       // down at the top climbs down
-      const wantsLadder = jumpPressed || (jump && p.ladderCool === 0 && p.stun === 0);
+      // (a player with a separate climb key just jumps when pressing jump at a ladder)
+      const wantsLadder = (jumpPressed && !c.climb) || (climbUp && p.ladderCool === 0 && p.stun === 0);
       const grab = wantsLadder ? ladderAt(p, 'grab') : null;
       const descend = !grab && downPressed && p.onGround ? ladderAt(p, 'top') : null;
       if (grab || descend) {
@@ -1316,8 +1390,8 @@
 
   function updateBubbles() {
     if (!matchOver() && --bubbleTimer <= 0) {
-      // 3 players get 50% more power-ups: they come 1.5x as often and up to 3 can be out at once
-      const more = players.length === 3 ? 1.5 : 1;
+      // More players, more power-ups: 3 players get 50% more (up to 3 out at once), 4 get twice as many (up to 4)
+      const more = players.length / 2;
       if (bubbles.filter(b => b.kind !== 'skull').length < 2 * more) spawnBubble();
       bubbleTimer = Math.round(rand(300, 600) / more);   // every 5-10 s (3.3-6.7 s with 3 players)
     }
@@ -1838,7 +1912,7 @@
     ctx.save();
     ctx.fillStyle = 'rgba(0,0,0,0.7)';
     ctx.fillRect(0, 0, W, H);
-    const px = 110, py = 50, pw = W - 220, ph = H - 100;
+    const px = 110, py = 30, pw = W - 220, ph = H - 60;
     ctx.fillStyle = 'rgba(20,24,30,0.95)';
     roundRect(px, py, pw, ph, 14);
     ctx.fill();
@@ -1873,14 +1947,17 @@
     };
 
     heading('Controls');
-    line('A / D move  ·  W jump / climb  ·  S crouch  ·  Left Shift shoot', allPlayers[0].light, 'P1');
-    line('← / → move  ·  ↑ jump / climb  ·  ↓ crouch  ·  Right Shift shoot', allPlayers[1].light, 'P2');
-    line('J / L move  ·  I jump / climb  ·  K crouch  ·  H shoot', allPlayers[2].light, 'P3');
+    // what each player in this match is using right now
+    for (const p of players) {
+      line(p.pad ? PAD_TEXT : p.controls ? p.controls.text : 'no controls', p.light, p.name);
+    }
+    line('Controllers become P1, P2, … in the order connected; everyone else uses the keyboard.',
+         'rgba(255,255,255,0.6)');
 
     heading('Rules');
     line(`• Fall off the bottom ${MAX_FALLS} times and you're out. The last player left wins.`);
     line('• Crouch + jump drops you down through a platform.');
-    line('• Press jump at a ladder to climb it; press crouch on top of one to climb down.');
+    line('• Hold climb (number pad: jump) at a ladder to climb it; press crouch on top of one to climb down.');
     line('• Running into a crouching player trips you, and standing shots fly over them.');
     line('• Crouch while running to roll: a roll trips standing players and flips over crouched ones.');
 
@@ -1977,16 +2054,16 @@
     ctx.fillText(`M · ${on ? SONGS[musicMode - 1].name : 'Off'}`, b.x + b.w, b.y + b.h + 11);
   }
 
-  // 2 / 3 player radio buttons
+  // 2 / 3 / 4 player radio buttons
   function drawPlayerCount() {
     ctx.save();
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    roundRect(W - 144, 6, 90, 36, 10);
+    roundRect(W - 186, 6, 132, 36, 10);
     ctx.fill();
     ctx.textAlign = 'center';
     ctx.font = 'bold 9px system-ui, sans-serif';
     ctx.fillStyle = 'rgba(255,255,255,0.7)';
-    ctx.fillText('PLAYERS', W - 99, 17);
+    ctx.fillText('PLAYERS', W - 120, 17);
     for (const b of COUNT_BTNS) {
       const on = players.length === b.n;
       const cx = b.x + 13, cy = 30;
@@ -2090,6 +2167,8 @@
   function frame(now) {
     acc += Math.min(100, now - last);
     last = now;
+    readPads();
+    assignInputs();
     if (helpOpen) acc = 0;              // paused while the help screen is open
     while (acc >= STEP) {
       const field = live();
