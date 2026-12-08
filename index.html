@@ -252,7 +252,7 @@
     if (GAME_KEYS.includes(e.code)) e.preventDefault();
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
-    if (e.code === 'Escape' && helpOpen) { helpOpen = false; keys.clear(); return; }
+    if (e.code === 'Escape' && (helpOpen || hatsOpen)) { helpOpen = hatsOpen = false; keys.clear(); return; }
     if (e.code === 'Enter' && matchOver() && !helpOpen) restartMatch();
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
   });
@@ -289,7 +289,7 @@
       };
     });
     if (start && !padStartHeld) {
-      if (helpOpen) helpOpen = false;
+      if (helpOpen || hatsOpen) helpOpen = hatsOpen = false;
       else if (matchOver()) restartMatch();
     }
     padStartHeld = start;
@@ -454,66 +454,166 @@
     o.stop(t + 0.15);
   }
 
-  // ---------- Background music (three original 8-bit songs, synthesized) ----------
-  const _ = null;
+  // ---------- Background music (six original 8-bit songs, synthesized) ----------
+  // Every loop is at least 20 seconds long.
+  const _ = null;   // hold the previous note through this step
+  const R = -1;     // rest: silence (also ends a held note)
   const midiHz = n => 440 * Math.pow(2, (n - 69) / 12);
-  // How many steps a note lasts: it's held through the rests (nulls) after it
+  const isNote = n => n !== null && n !== R;
+  // How many steps a note lasts: it's held through the holds (nulls) after it
   function holdLen(arr, i, max) {
     let len = 1;
     while (len < max && arr[(i + len) % arr.length] === null) len++;
     return len;
   }
+  // Melody written as bars of [note, steps] pairs -> one entry per step
+  function seq(bars) {
+    const out = [];
+    for (const bar of bars) for (const [n, len] of bar) {
+      out.push(n);
+      for (let k = 1; k < len; k++) out.push(null);
+    }
+    return out;
+  }
 
-  // Song 1 "Arcade": 140 BPM eighth notes, A minor over Am - F - C - G.
+  // Song 1 "Arcade": 140 BPM eighth notes, A minor. 16 bars (27 s):
+  // A section over Am - F - C - G (twice), B section over F - G - Em - Am | Dm - Em - F - E.
   // Square-wave lead, triangle bass bouncing in octaves, noise drums.
   const ARCADE_LEAD = [
     76, _, 72, 69, 72, 76, 74, 72,   69, _, 72, 77, 76, _, 74, 72,
     72, _, 76, 79, 76, 72, 74, 76,   74, _, 71, 67, 71, 74, 72, 71,
     81, _, 79, 76, 79, _, 76, 72,    77, _, 76, 72, 69, _, 72, 74,
     76, 79, 76, 72, 79, _, 84, _,    83, _, 79, 74, 71, _, 74, _,
+    // B section
+    77, _, 76, 72, 69, 72, 77, 79,   79, _, 74, 71, 67, 71, 74, 76,
+    76, _, 71, 67, 64, 67, 71, 72,   69, _, _, 72, 76, _, 72, _,
+    74, _, 77, 74, 69, 74, 77, 81,   79, _, 76, 71, 76, 79, 83, _,
+    84, _, 81, 77, 81, _, 77, 76,    76, _, 80, _, 83, _, 80, 76,
   ];
-  const ARCADE_ROOTS = [45, 41, 48, 43, 45, 41, 48, 43];   // A, F, C, G (one per bar)
+  const ARCADE_ROOTS = [45, 41, 48, 43, 45, 41, 48, 43,      // A, F, C, G (one per bar)
+                        41, 43, 40, 45, 38, 40, 41, 40];     // F, G, E, A, D, E, F, E
 
-  // Song 2 "Folk": a jig in 6/8, D major over D - G - D - A | D - G - A - D.
+  // Song 2 "Folk": a jig in 6/8, D major, in the usual A A B B form. 32 bars (33 s).
   // Thin pulse-wave "whistle" lead, boom-chick triangle bass, hand-drum thumps.
-  const FOLK_LEAD = [
+  const FOLK_A = [
     69, 66, 69, 74, 69, 66,   67, 71, 74, 71, 67, 71,
     69, 66, 62, 66, 69, 74,   76, 74, 73, 71, 69, _,
     74, 73, 74, 78, 74, 69,   71, 74, 79, 78, 76, 74,
     76, 78, 76, 73, 69, 73,   74, _, _, 62, _, _,
   ];
-  const FOLK_ROOTS = [50, 43, 50, 45, 50, 43, 45, 50];      // D, G, D, A, D, G, A, D
-  const FOLK_THIRD = [4, 4, 4, 4, 4, 4, 4, 4];              // all major chords
+  const FOLK_B = [
+    71, 74, 78, 74, 71, 74,   79, 78, 76, 74, 71, 67,
+    69, 74, 78, 81, 78, 74,   76, 73, 69, 73, 76, 79,
+    78, 76, 74, 71, 74, 78,   79, _, 74, 71, 74, 79,
+    76, 78, 76, 73, 71, 69,   74, _, _, 74, 73, 71,
+  ];
+  const FOLK_LEAD = [].concat(FOLK_A, FOLK_A, FOLK_B, FOLK_B);
+  const FOLK_A_ROOTS = [50, 43, 50, 45, 50, 43, 45, 50];    // D, G, D, A, D, G, A, D
+  const FOLK_B_ROOTS = [47, 43, 50, 45, 47, 43, 45, 50];    // Bm, G, D, A, Bm, G, A, D
+  const FOLK_ROOTS = [].concat(FOLK_A_ROOTS, FOLK_A_ROOTS, FOLK_B_ROOTS, FOLK_B_ROOTS);
+  const FOLK_B_THIRD = [3, 4, 4, 4, 3, 4, 4, 4];            // B minor is the only minor chord
+  const FOLK_THIRD = [].concat(Array(16).fill(4), FOLK_B_THIRD, FOLK_B_THIRD);
 
-  // Song 3 "Rock": 132 BPM in E minor. Lightly overdriven power chords
+  // Song 3 "Rock": 132 BPM in E minor. 16 bars (29 s): the E riff, then a
+  // C - D - E - E | C - D - B - B section. Lightly overdriven power chords
   // (repeated notes only on the eighths), a lead on top, a steady backbeat.
   const METAL_RIFF_A = [40, 40, 40, 40, 40, 40, 43, 40, 40, 40, 40, 40, 46, 45, 43, _];
   const METAL_RIFF_B = [40, 40, 40, 40, 40, 40, 43, 40, 40, 40, 40, 40, 47, 46, 45, 43];
   const METAL_RIFF_C = [40, 40, 40, 40, 48, _, 48, 48, 47, _, 47, 47, 46, 45, 43, 41];
+  const rockBar = r => [r, _, r, _, r, _, r, r, r, _, r, _, r, r, r, _];
   const METAL_RIFF = [].concat(METAL_RIFF_A, METAL_RIFF_B, METAL_RIFF_A, METAL_RIFF_C,
-                               METAL_RIFF_A, METAL_RIFF_B, METAL_RIFF_A, METAL_RIFF_C);
-  const METAL_LEAD = [
+                               METAL_RIFF_A, METAL_RIFF_B, METAL_RIFF_A, METAL_RIFF_C,
+                               ...[48, 50, 52, 52, 48, 50, 47, 47].map(rockBar));
+  const METAL_LEAD_A = [
     76, _, _, _, 74, _, 76, _, 79, _, _, _, 78, _, 74, _,
     76, _, _, _, 71, _, 74, _, 76, _, _, _, 71, _, 67, _,
     76, _, _, _, 74, _, 76, _, 79, _, 81, _, 82, _, 81, _,
     79, _, 78, _, 76, _, 74, _, 71, _, 70, _, 71, _, _, _,
   ];
+  const METAL_LEAD = [].concat(METAL_LEAD_A, METAL_LEAD_A, seq([
+    [[72, 8], [76, 4], [79, 4]],             // C
+    [[78, 8], [74, 4], [81, 4]],             // D
+    [[79, 12], [78, 2], [76, 2]],            // Em
+    [[76, 16]],                              // Em
+    [[79, 4], [76, 4], [72, 4], [76, 4]],    // C
+    [[78, 4], [81, 4], [86, 8]],             // D
+    [[83, 8], [78, 4], [75, 4]],             // B
+    [[78, 8], [75, 4], [71, 4]],             // B
+  ]));
+
+  // Song 4 "Space": 104 BPM, slow and dreamy. 16 bars (37 s). Echoing triangle
+  // arpeggios over Cmaj7 - Am7 - Fmaj7 - G6 | Em7 - Am7 - Dm7 - G7, a soft sine melody.
+  const SPACE_CHORDS = [[48, [0, 4, 7, 11]], [45, [0, 3, 7, 10]], [41, [0, 4, 7, 11]], [43, [0, 4, 7, 9]],
+                        [40, [0, 3, 7, 10]], [45, [0, 3, 7, 10]], [38, [0, 3, 7, 10]], [43, [0, 4, 7, 10]]];
+  const SPACE_LEAD = seq([
+    [[76, 8], [79, 4], [83, 4]],   [[84, 12], [83, 2], [81, 2]],
+    [[81, 8], [77, 4], [76, 4]],   [[74, 16]],
+    [[71, 8], [74, 4], [79, 4]],   [[76, 12], [74, 2], [72, 2]],
+    [[74, 8], [77, 4], [81, 4]],   [[79, 8], [R, 8]],
+    [[76, 4], [79, 4], [83, 4], [86, 4]],   [[84, 16]],
+    [[81, 4], [79, 4], [77, 4], [76, 4]],   [[74, 12], [R, 4]],
+    [[71, 4], [74, 4], [79, 4], [83, 4]],   [[81, 8], [79, 4], [76, 4]],
+    [[77, 8], [74, 4], [71, 4]],   [[71, 8], [R, 8]],
+  ]);
+  const SPACE_ARP = [0, 1, 2, 3, 4, 3, 2, 1];   // up and down through the chord
+
+  // Song 5 "Swing": a 12-bar blues in F at 126 BPM with swung eighths (23 s).
+  // Walking triangle bass, little chord stabs on 2 and 4, ride cymbal, pulse-wave lead.
+  const SWING_ROOTS = [41, 41, 41, 41, 46, 46, 41, 41, 48, 46, 41, 48];   // F F F F Bb Bb F F C Bb F C
+  const SWING_LEAD = seq([
+    [[72, 1], [75, 1], [77, 2], [75, 1], [72, 1], [R, 2]],
+    [[69, 2], [72, 2], [R, 4]],
+    [[72, 1], [75, 1], [77, 2], [75, 1], [72, 1], [R, 2]],
+    [[77, 2], [75, 1], [72, 1], [69, 4]],
+    [[74, 1], [77, 1], [80, 2], [77, 1], [74, 1], [R, 2]],
+    [[74, 2], [77, 2], [R, 4]],
+    [[72, 1], [75, 1], [77, 2], [75, 1], [72, 1], [R, 2]],
+    [[69, 2], [65, 2], [R, 4]],
+    [[76, 1], [79, 1], [82, 2], [79, 1], [76, 1], [R, 2]],
+    [[74, 1], [77, 1], [80, 2], [77, 1], [74, 1], [R, 2]],
+    [[72, 2], [69, 1], [72, 1], [65, 4]],
+    [[R, 2], [76, 2], [79, 2], [82, 2]],
+  ]);
+
+  // Song 6 "Chase": 168 BPM, D minor, fast and driving. 16 bars (23 s):
+  // Dm Dm Bb C | Dm Dm Bb A | Gm Gm Dm Dm | Bb C A A. Pumping octave bass,
+  // offbeat chord stabs, square lead, busy drums.
+  const CHASE_ROOTS = [50, 50, 46, 48, 50, 50, 46, 45, 43, 43, 50, 50, 46, 48, 45, 45];
+  const CHASE_THIRD = [3, 3, 4, 4, 3, 3, 4, 4, 3, 3, 3, 3, 4, 4, 4, 4];   // minor / major chords
+  const CHASE_LEAD = seq([
+    [[74, 1], [77, 1], [81, 1], [77, 1], [74, 1], [77, 1], [81, 2]],
+    [[86, 2], [84, 1], [81, 1], [79, 2], [77, 2]],
+    [[82, 2], [81, 1], [77, 1], [74, 2], [77, 2]],
+    [[79, 2], [76, 1], [72, 1], [76, 2], [79, 2]],
+    [[74, 1], [77, 1], [81, 1], [77, 1], [74, 1], [77, 1], [81, 2]],
+    [[86, 2], [88, 1], [86, 1], [84, 2], [81, 2]],
+    [[82, 1], [81, 1], [79, 1], [77, 1], [74, 2], [77, 2]],
+    [[76, 2], [73, 2], [76, 2], [81, 2]],
+    [[79, 2], [82, 1], [86, 1], [82, 2], [79, 2]],
+    [[77, 1], [79, 1], [82, 2], [79, 4]],
+    [[81, 2], [77, 1], [74, 1], [77, 2], [81, 2]],
+    [[86, 4], [R, 4]],
+    [[82, 1], [86, 1], [89, 2], [86, 2], [82, 2]],
+    [[84, 1], [88, 1], [91, 2], [88, 2], [84, 2]],
+    [[85, 2], [88, 2], [85, 2], [81, 2]],
+    [[76, 1], [79, 1], [81, 1], [85, 1], [88, 4]],
+  ]);
 
   const SONGS = [
-    { name: 'Arcade', stepSec: 60 / 140 / 2, length: 64, step(i, t, s) {
+    { name: 'Arcade', stepSec: 60 / 140 / 2, length: 128, step(i, t, s) {
         const bar = Math.floor(i / 8), pos = i % 8;
         const n = ARCADE_LEAD[i];
-        if (n !== null) tone('square', midiHz(n), t, s * holdLen(ARCADE_LEAD, i, 2) * 0.9, 0.08);
+        if (isNote(n)) tone('square', midiHz(n), t, s * holdLen(ARCADE_LEAD, i, 2) * 0.9, 0.08);
         const root = ARCADE_ROOTS[bar];
         tone('triangle', midiHz(pos % 2 ? root + 12 : root), t, s * 0.85, 0.25);  // octave bounce
         if (pos === 0 || pos === 4) drum('kick', t);
         if (pos === 2 || pos === 6) drum('snare', t);
         if (pos % 2) drum('hat', t);
       } },
-    { name: 'Folk', stepSec: 60 / 116 / 3, length: 48, step(i, t, s) {
+    { name: 'Folk', stepSec: 60 / 116 / 3, length: 192, step(i, t, s) {
         const bar = Math.floor(i / 6), pos = i % 6;
         const n = FOLK_LEAD[i];
-        if (n !== null) tone('pulse', midiHz(n), t, s * holdLen(FOLK_LEAD, i, 3) * 0.85, 0.07);
+        if (isNote(n)) tone('pulse', midiHz(n), t, s * holdLen(FOLK_LEAD, i, 3) * 0.85, 0.07);
         const root = FOLK_ROOTS[bar];
         if (pos === 0) tone('triangle', midiHz(root), t, s * 2.6, 0.28);          // boom
         if (pos === 3) tone('triangle', midiHz(root + 7), t, s * 2.6, 0.22);      // ...chick (the fifth)
@@ -525,7 +625,7 @@
         if (pos === 3) drum('tom', t, 0.6);
         if (pos === 2 || pos === 5) drum('hat', t, 0.6);
       } },
-    { name: 'Rock', stepSec: 60 / 132 / 4, length: 128, step(i, t, s) {
+    { name: 'Rock', stepSec: 60 / 132 / 4, length: 256, step(i, t, s) {
         const bar = Math.floor(i / 16), pos = i % 16;
         const r = METAL_RIFF[i];
         const prev = METAL_RIFF[(i + METAL_RIFF.length - 1) % METAL_RIFF.length];
@@ -534,22 +634,71 @@
           tone('sawtooth', midiHz(r), t, s * 1.4, 0.07, guitarBus);
           tone('sawtooth', midiHz(r + 7), t, s * 1.4, 0.05, guitarBus);
         }
-        const li = i % METAL_LEAD.length;
-        const n = METAL_LEAD[li];
-        if (n !== null) tone('square', midiHz(n), t, s * holdLen(METAL_LEAD, li, 4) * 0.9, 0.05);
+        const n = METAL_LEAD[i];
+        if (isNote(n)) tone('square', midiHz(n), t, s * holdLen(METAL_LEAD, i, 16) * 0.9, 0.05);
         if (pos === 0 || pos === 8 || pos === 10) drum('kick', t, 0.8);
         if (pos === 4 || pos === 12) drum('snare', t, 0.9);
-        if (pos === 0 && (bar === 0 || bar === 4)) drum('crash', t, 0.6);
+        if (pos === 0 && bar % 4 === 0) drum('crash', t, 0.6);
         else if (pos % 4 === 2) drum('hat', t, 0.8);
+      } },
+    { name: 'Space', stepSec: 60 / 104 / 4, length: 256, step(i, t, s) {
+        const bar = Math.floor(i / 16), pos = i % 16;
+        const [root, ivs] = SPACE_CHORDS[bar % 8];
+        const tones = ivs.map(v => root + 24 + v).concat(root + 36);
+        const arp = midiHz(tones[SPACE_ARP[pos % 8]]);
+        tone('triangle', arp, t, s * 0.9, 0.045);
+        tone('triangle', arp, t + s * 3, s * 0.9, 0.015);                         // echo
+        if (pos === 0) tone('triangle', midiHz(root), t, s * 15, 0.22);           // long bass note
+        const n = SPACE_LEAD[i];
+        if (isNote(n)) {
+          const len = s * holdLen(SPACE_LEAD, i, 16);
+          tone('sine', midiHz(n), t, len * 0.95, 0.12);
+          tone('sine', midiHz(n), t + s * 3, len * 0.9, 0.04);                    // echo
+        }
+        if (pos === 0) drum('kick', t, 0.45);
+        if (pos === 8) drum('kick', t, 0.3);
+        if (pos % 4 === 2) drum('hat', t, 0.35);
+      } },
+    { name: 'Swing', stepSec: 60 / 126 / 2, length: 96, step(i, t, s) {
+        const bar = Math.floor(i / 8), pos = i % 8;
+        if (pos % 2) t += s / 3;                       // swing: off-beat eighths come late
+        const root = SWING_ROOTS[bar], next = SWING_ROOTS[(bar + 1) % SWING_ROOTS.length];
+        if (pos % 2 === 0) {                           // walking bass: root, 3rd, 5th, then lead into the next bar
+          const walk = [root, root + 4, root + 7, next === root ? root + 9 : next - 1][pos / 2];
+          tone('triangle', midiHz(walk), t, s * 1.8, 0.3);
+        }
+        if (pos === 2 || pos === 6) {                  // chord stab: 3rd and 7th
+          tone('square', midiHz(root + 16), t, s * 0.6, 0.022);
+          tone('square', midiHz(root + 22), t, s * 0.6, 0.022);
+        }
+        const n = SWING_LEAD[i];
+        if (isNote(n)) tone('pulse', midiHz(n), t, s * holdLen(SWING_LEAD, i, 4) * 0.85, 0.06);
+        if (pos % 2 === 0 || pos === 3 || pos === 7) drum('hat', t, pos % 2 ? 0.35 : 0.5);   // ride
+        if (pos === 0) drum('kick', t, 0.4);
+        if (pos === 2 || pos === 6) drum('snare', t, 0.3);
+      } },
+    { name: 'Chase', stepSec: 60 / 168 / 2, length: 128, step(i, t, s) {
+        const bar = Math.floor(i / 8), pos = i % 8;
+        const root = CHASE_ROOTS[bar];
+        tone('triangle', midiHz(pos % 2 ? root + 12 : root), t, s * 0.8, 0.26);  // pumping octaves
+        if (pos === 0 || pos === 3 || pos === 6) {                                // chord stabs
+          for (const v of [0, CHASE_THIRD[bar], 7]) tone('sawtooth', midiHz(root + 12 + v), t, s * 0.6, 0.025, guitarBus);
+        }
+        const n = CHASE_LEAD[i];
+        if (isNote(n)) tone('square', midiHz(n), t, s * holdLen(CHASE_LEAD, i, 4) * 0.9, 0.055);
+        if (pos === 0 || pos === 3 || pos === 4) drum('kick', t, 0.9);
+        if (pos === 2 || pos === 6) drum('snare', t);
+        if (pos === 0 && bar % 4 === 0) drum('crash', t, 0.5);
+        else drum('hat', t, 0.6);
       } },
   ];
 
-  // 0 = off, 1-3 = song number. The music button cycles 1 -> 2 -> 3 -> off -> 1.
+  // 0 = off, 1-6 = song number. The music button cycles 1 -> 2 -> ... -> 6 -> off -> 1.
   let musicMode = 1;
   try {
     const saved = localStorage.getItem('stickPlatformerMusic');
     if (saved === 'off') musicMode = 0;
-    else if (saved === '2' || saved === '3') musicMode = +saved;
+    else if (+saved >= 2 && +saved <= SONGS.length) musicMode = +saved;
   } catch (e) {}
   let musicOut = null, musicGain = null, guitarBus = null;
   let musicTimer = null, musicStep = 0, nextStepTime = 0;
@@ -673,7 +822,7 @@
   }
 
   function cycleMusic() {
-    musicMode = musicMode === 3 ? 0 : musicMode + 1;
+    musicMode = musicMode === SONGS.length ? 0 : musicMode + 1;
     try { localStorage.setItem('stickPlatformerMusic', musicMode ? String(musicMode) : 'off'); } catch (e) {}
     if (musicMode > 0) {
       const wasRunning = !!musicTimer;
@@ -702,9 +851,82 @@
   // "?" button: opens the controls and rules screen (the game pauses while it's open)
   const HELP_BTN = { x: W - 232, y: 8, w: 40, h: 32 };
   let helpOpen = false;
+
+  // ---------- Hats ----------
+  // "Hats" button (left of Help) opens a screen where each player picks a hat.
+  // Pick by clicking, or with your own left / right (keyboard or controller).
+  const HATS_BTN = { x: W - 276, y: 8, w: 40, h: 32 };
+  const HATS = [
+    { id: 'none',     label: 'None' },
+    { id: 'cowboy',   label: 'Cowboy',   lift: 10 },   // lift: how far the name tag moves up
+    { id: 'top',      label: 'Top hat',  lift: 15 },
+    { id: 'party',    label: 'Pompom',   lift: 23 },
+    { id: 'sombrero', label: 'Sombrero', lift: 13 },
+    { id: 'cap',      label: 'Ball cap', lift: 7 },
+  ];
+  const HATS_KEY = 'stickPlatformerHats';
+  let hatsOpen = false;
+  const hatLift = p => (HATS.find(h => h.id === p.hat) || {}).lift || 0;
+
+  function saveHats() {
+    const out = {};
+    for (const p of allPlayers) out[p.name] = p.hat;
+    try { localStorage.setItem(HATS_KEY, JSON.stringify(out)); } catch (e) {}
+  }
+  function loadHats() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(HATS_KEY)) || {}; } catch (e) {}
+    for (const p of allPlayers) p.hat = HATS.some(h => h.id === saved[p.name]) ? saved[p.name] : 'none';
+  }
+
+  function openHats() {
+    hatsOpen = true;
+    helpOpen = false;
+    keys.clear();
+    // left / right must be let go before they change anything
+    for (const p of players) { p.hatL = true; p.hatR = true; }
+  }
+
+  // Layout of the hats screen: one row per player, one box per hat
+  const HP = { x: 110, y: 30, w: W - 220, h: H - 60 };
+  function hatRows() {
+    const rowH = Math.min(92, (HP.h - 90) / players.length);
+    return players.map((p, r) => {
+      const y = HP.y + 64 + r * rowH;
+      return { p, y, h: rowH,
+               boxes: HATS.map((hat, k) => ({ hat, x: HP.x + 150 + k * 96, y: y + 6, w: 88, h: rowH - 14 })) };
+    });
+  }
+
+  function cycleHat(p, dir) {
+    const k = HATS.findIndex(h => h.id === p.hat);
+    p.hat = HATS[(k + dir + HATS.length) % HATS.length].id;
+    saveHats();
+  }
+
+  // Called every frame while the hats screen is open
+  function hatsInput() {
+    for (const p of players) {
+      const inp = playerInput(p);
+      if (inp.left && !p.hatL) cycleHat(p, -1);
+      if (inp.right && !p.hatR) cycleHat(p, 1);
+      p.hatL = inp.left;
+      p.hatR = inp.right;
+    }
+  }
+
   canvas.addEventListener('click', e => {
     const pt = canvasPoint(e);
     if (helpOpen) { helpOpen = false; return; }   // any click closes the help screen
+    if (hatsOpen) {
+      for (const row of hatRows()) {
+        const box = row.boxes.find(b => inRect(pt, b));
+        if (box) { row.p.hat = box.hat.id; saveHats(); return; }
+      }
+      if (!inRect(pt, HP)) hatsOpen = false;      // click outside the panel closes it
+      return;
+    }
+    if (inRect(pt, HATS_BTN)) { openHats(); return; }
     if (inRect(pt, HELP_BTN)) { helpOpen = true; keys.clear(); return; }
     if (onMusicBtn(pt)) { cycleMusic(); return; }
     unlockAudio();
@@ -714,7 +936,8 @@
   });
   canvas.addEventListener('mousemove', e => {
     const pt = canvasPoint(e);
-    const hot = helpOpen || inRect(pt, HELP_BTN) || onMusicBtn(pt) || inRect(pt, RESET_BTN) ||
+    const hot = helpOpen || hatsOpen || inRect(pt, HELP_BTN) || inRect(pt, HATS_BTN) ||
+                onMusicBtn(pt) || inRect(pt, RESET_BTN) ||
                 COUNT_BTNS.some(b => inRect(pt, b));
     canvas.style.cursor = hot ? 'pointer' : 'default';
   });
@@ -851,6 +1074,7 @@
       shotFall: false,          // a shot already counted this knock-over as a fall
       climbing: null, climbAnim: 0,
       ladderCool: 0,            // frames before holding up can grab a ladder again
+      hat: 'none', hatL: false, hatR: false,
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
@@ -903,6 +1127,7 @@
     makePlayer('P4', '#e07800', '#ffbe6b', null, -1),
   ];
   let players = allPlayers.slice(0, playerCount);   // players in the current match
+  loadHats();
 
   // Controllers take P1, P2, ... in the order they connected; everyone after that
   // gets the next keyboard layout. Re-checked every frame, so plugging in a
@@ -999,16 +1224,25 @@
     }
   }
 
+  // What this player is pressing right now, on their keyboard layout or controller
+  function playerInput(p) {
+    const c = (p.controls && p.controls.keys) || {};
+    const on = code => !!code && keys.has(code);
+    const pad = p.pad || {};
+    return {
+      left: on(c.left) || !!pad.left, right: on(c.right) || !!pad.right,
+      jump: on(c.jump) || !!pad.jump, down: on(c.down) || !!pad.down,
+      use: on(c.use) || !!pad.use,
+      // Climbing: the climb key if this player has one, otherwise the jump key; on a
+      // controller, A / D-pad up climb too and stick-up only climbs
+      climbUp: (c.climb ? on(c.climb) : on(c.jump)) || !!pad.jump || !!pad.climb,
+    };
+  }
+
   function update(p) {
-    const c = (p.controls && p.controls.keys) || {};       // this player's keyboard layout, if any
-    const on = code => !!code && !matchOver() && keys.has(code);   // controls freeze after the match ends
-    const pad = (!matchOver() && p.pad) || {};             // this player's controller, if any
-    const left = on(c.left) || !!pad.left, right = on(c.right) || !!pad.right;
-    const jump = on(c.jump) || !!pad.jump, down = on(c.down) || !!pad.down;
-    const use = on(c.use) || !!pad.use;
-    // Climbing: the climb key if this player has one, otherwise the jump key; on a
-    // controller, A / D-pad up climb too and stick-up only climbs
-    const climbUp = (c.climb ? on(c.climb) : on(c.jump)) || !!pad.jump || !!pad.climb;
+    const inp = matchOver() ? {} : playerInput(p);   // controls freeze after the match ends
+    const left = !!inp.left, right = !!inp.right;
+    const jump = !!inp.jump, down = !!inp.down, use = !!inp.use, climbUp = !!inp.climbUp;
     const jumpPressed = jump && !p.jumpHeld;
     const downPressed = down && !p.downHeld;
     const usePressed = use && !p.useHeld;
@@ -1056,7 +1290,8 @@
       // Ladders: pressing jump, or holding it while passing one, grabs and climbs;
       // down at the top climbs down
       // (a player with a separate climb key just jumps when pressing jump at a ladder)
-      const wantsLadder = (jumpPressed && !c.climb) || (climbUp && p.ladderCool === 0 && p.stun === 0);
+      const ownClimbKey = !!(p.controls && p.controls.keys.climb);
+      const wantsLadder = (jumpPressed && !ownClimbKey) || (climbUp && p.ladderCool === 0 && p.stun === 0);
       const grab = wantsLadder ? ladderAt(p, 'grab') : null;
       const descend = !grab && downPressed && p.onGround ? ladderAt(p, 'top') : null;
       if (grab || descend) {
@@ -1614,6 +1849,7 @@
     const head = (x, y) => {
       ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.arc(x + f * 4, y - 1, 1.8, 0, Math.PI * 2); ctx.fill();
+      drawHat(p.hat, x, y, f);
     };
     // Jump shoes on both feet; they dim once the air jump has been used,
     // and turn yellow with 2 jumps left and red with 1 left
@@ -1800,6 +2036,7 @@
       ctx.translate(cx, foot);
       const pose = p.climbing ? 'climb' : p.crouch ? 'crouch' : (p.onGround ? 'ground' : 'air');
       drawFigure(p, pose);
+      tagY -= hatLift(p);               // keep the name above the hat
     }
     ctx.restore();
 
@@ -1885,9 +2122,133 @@
   function drawHud() {
     drawScoreboard();
     drawHelpButton();
+    drawHatsButton();
     drawMusicButton();
     drawPlayerCount();
     drawTally();
+  }
+
+  // A hat in stick-figure style (lines in the current stroke color), sitting on a
+  // head centered at (x, y); f is the way the figure faces.
+  function drawHat(kind, x, y, f) {
+    if (!kind || kind === 'none') return;
+    ctx.save();
+    ctx.translate(x, y - 7);
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const path = pts => {
+      ctx.beginPath();
+      ctx.moveTo(pts[0], pts[1]);
+      for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+      ctx.stroke();
+    };
+    const dot = (cx, cy, r) => { ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); };
+    if (kind === 'cowboy') {
+      ctx.beginPath();                                       // brim curling up at both ends
+      ctx.moveTo(-16, -3); ctx.quadraticCurveTo(0, 6, 16, -3);
+      ctx.stroke();
+      path([-7, 0, -6, -9, -2, -11, 0, -8, 2, -11, 6, -9, 7, 0]);   // crown with a dent
+    } else if (kind === 'top') {
+      path([-12, 1, 12, 1]);                                 // brim
+      path([-7, 1, -7, -16, 7, -16, 7, 1]);                  // tall crown
+      path([-7, -3, 7, -3]);                                 // band
+    } else if (kind === 'party') {
+      const tip = f * 3;                                     // cone leans the way you face
+      path([-8, 2, tip, -17, 8, 2]);
+      const k = 8 / 19;                                      // stripe partway up
+      path([-8 + k * (tip + 8), -6, 8 + k * (tip - 8), -6]);
+      dot(tip, -20, 3.4);                                    // pompom
+    } else if (kind === 'sombrero') {
+      ctx.beginPath(); ctx.ellipse(0, 0, 20, 4, 0, 0, Math.PI * 2); ctx.stroke();   // huge brim
+      ctx.beginPath();                                       // round crown
+      ctx.moveTo(-7, -1); ctx.quadraticCurveTo(-7, -15, 0, -15); ctx.quadraticCurveTo(7, -15, 7, -1);
+      ctx.stroke();
+      ctx.lineWidth = 2;
+      path([-6, -5, -3, -8, 0, -5, 3, -8, 6, -5]);           // zigzag band
+    } else if (kind === 'cap') {
+      ctx.beginPath(); ctx.arc(0, 1, 9, Math.PI, 0); ctx.stroke();   // dome
+      path([f * 7, 1, f * 18, 3]);                           // bill, pointing forward
+      dot(0, -8, 1.6);                                       // button on top
+    }
+    ctx.restore();
+  }
+
+  function drawHatsButton() {
+    const b = HATS_BTN;
+    ctx.save();
+    ctx.fillStyle = hatsOpen ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+    ctx.scale(0.85, 0.85);
+    ctx.strokeStyle = ctx.fillStyle = '#fff';
+    drawHat('top', 0, 14.5, 1);
+    ctx.restore();
+    ctx.save();
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillText('Hats', b.x + b.w / 2, b.y + b.h + 11);
+    ctx.restore();
+  }
+
+  // Each player's row: name, a preview of their figure, and a box per hat
+  function drawHatsScreen() {
+    if (!hatsOpen) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(20,24,30,0.95)';
+    roundRect(HP.x, HP.y, HP.w, HP.h, 14);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.fillText('Hats', HP.x + 30, HP.y + 42);
+
+    for (const row of hatRows()) {
+      const p = row.p;
+      ctx.textAlign = 'left';
+      ctx.font = 'bold 16px system-ui, sans-serif';
+      ctx.fillStyle = p.light;
+      ctx.fillText(p.name, HP.x + 30, row.y + row.h / 2 + 5);
+
+      ctx.save();                                            // preview figure wearing the hat
+      const s = Math.min(1, (row.h - 6) / 84);
+      ctx.translate(HP.x + 100, row.y + row.h - 6);
+      ctx.scale(s, s);
+      ctx.strokeStyle = ctx.fillStyle = p.light;
+      ctx.lineWidth = 4;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      drawFigure({ facing: 1, ammo: 0, anim: 0, shoes: 0, hat: p.hat, vy: 0,
+                   onGround: true, airJumpUsed: false, climbAnim: 0 }, 'ground');
+      ctx.restore();
+
+      for (const b of row.boxes) {
+        const sel = b.hat.id === p.hat;
+        ctx.fillStyle = sel ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.05)';
+        roundRect(b.x, b.y, b.w, b.h, 8);
+        ctx.fill();
+        if (sel) { ctx.strokeStyle = p.light; ctx.lineWidth = 2.5; ctx.stroke(); }
+        ctx.save();
+        ctx.translate(b.x + b.w / 2, b.y + b.h / 2 - 6);
+        ctx.strokeStyle = ctx.fillStyle = sel ? p.light : 'rgba(255,255,255,0.75)';
+        drawHat(b.hat.id, 0, 12, 1);
+        ctx.restore();
+        ctx.textAlign = 'center';
+        ctx.font = (sel ? 'bold ' : '') + '12px system-ui, sans-serif';
+        ctx.fillStyle = sel ? '#fff' : 'rgba(255,255,255,0.6)';
+        ctx.fillText(b.hat.label, b.x + b.w / 2, b.y + b.h - 8);
+      }
+    }
+    ctx.textAlign = 'center';
+    ctx.font = '13px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText('Click a hat, or use your own left / right  ·  Click outside or press Esc to close',
+                 W / 2, HP.y + HP.h - 16);
+    ctx.restore();
   }
 
   function drawHelpButton() {
@@ -2022,10 +2383,19 @@
       ctx.textAlign = 'center';
       ctx.fillText(String(musicMode), b.x + b.w - 10, b.y + b.h / 2 + 5);
     }
-    // two beamed eighth notes (shifted left to make room for the number)
-    ctx.translate(b.x + b.w / 2 - (on ? 5 : 0), b.y + b.h / 2);
+    // the current song's icon (shifted left to make room for the number)
+    if (on) {
+      ctx.translate(b.x + b.w / 2 - 6, b.y + b.h / 2);
+      ctx.scale(0.9, 0.9);
+      drawSongIcon(musicMode);
+      ctx.restore();
+      drawMusicCaption(b, on);
+      return;
+    }
+    // off: two beamed eighth notes with a red slash
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
     ctx.scale(0.85, 0.85);
-    ctx.fillStyle = ctx.strokeStyle = on ? '#fff' : 'rgba(255,255,255,0.45)';
+    ctx.fillStyle = ctx.strokeStyle = 'rgba(255,255,255,0.45)';
     ctx.lineWidth = 2;
     for (const nx of [-6, 6]) {
       ctx.beginPath();
@@ -2048,10 +2418,87 @@
       ctx.stroke();
     }
     ctx.restore();
+    drawMusicCaption(b, on);
+  }
+
+  function drawMusicCaption(b, on) {
     ctx.font = '10px system-ui, sans-serif';
     ctx.textAlign = 'right';
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillText(`M · ${on ? SONGS[musicMode - 1].name : 'Off'}`, b.x + b.w, b.y + b.h + 11);
+  }
+
+  // A small picture of each song's style, centered on the origin (about 22px across)
+  function drawSongIcon(mode) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const circle = (x, y, r, fill, stroke, lw = 1.5) => {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+      if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke(); }
+    };
+    if (mode === 1) {                       // Arcade: joystick
+      ctx.fillStyle = '#ddd';
+      roundRect(-10, 4, 20, 6, 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ddd';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(-1, 5); ctx.lineTo(2, -5); ctx.stroke();
+      circle(2.5, -6.5, 4, '#ff5a4a');
+      circle(6, 3, 1.8, '#ffd400');
+    } else if (mode === 2) {                // Folk: acoustic guitar
+      ctx.strokeStyle = '#a0662e';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(1, -1); ctx.lineTo(9, -9); ctx.stroke();   // neck
+      ctx.fillStyle = '#7a4a1f';
+      ctx.fillRect(7.5, -12, 4.5, 4.5);                                        // headstock
+      circle(-3, 4, 6.5, '#e0a868');
+      circle(1, -1, 4.5, '#e0a868');
+      circle(-1.5, 2.5, 1.9, '#4a2c10');                                       // sound hole
+    } else if (mode === 3) {                // Rock: guitar amp
+      ctx.fillStyle = '#2a2a2a';
+      roundRect(-10, -10, 20, 20, 2.5);
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      for (const kx of [-6, -2, 2, 6]) circle(kx, -6, 1.1, '#ffd400');          // knobs
+      circle(0, 3, 5, '#555', '#ddd', 1.2);                                     // speaker
+      circle(0, 3, 1.6, '#ddd');
+    } else if (mode === 4) {                // Space: ringed planet and stars
+      for (const [sx, sy] of [[-10, -8], [9, -9], [10, 8], [-9, 9]]) circle(sx, sy, 0.9, '#fff');
+      circle(0, 0, 6, '#7fb0ff');
+      ctx.strokeStyle = '#ffd400';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 11, 3.5, -0.35, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.save();                                                               // front of the planet over the back of the ring
+      ctx.beginPath(); ctx.rect(-12, -12, 24, 12); ctx.clip();
+      circle(0, 0, 6, '#7fb0ff');
+      ctx.restore();
+    } else if (mode === 5) {                // Swing: trumpet
+      const gold = '#ffcf40';
+      ctx.strokeStyle = gold;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.moveTo(-11, 0); ctx.lineTo(4, 0); ctx.stroke();    // tube
+      ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.ellipse(-2, 3.5, 5, 2.5, 0, 0, Math.PI * 2); ctx.stroke();   // loop
+      ctx.fillStyle = gold;
+      ctx.beginPath();                                                          // bell
+      ctx.moveTo(3, -1.5); ctx.lineTo(11, -6); ctx.lineTo(11, 6); ctx.lineTo(3, 1.5);
+      ctx.closePath(); ctx.fill();
+      for (const vx of [-6, -3, 0]) ctx.fillRect(vx - 0.9, -6, 1.8, 6);        // valves
+    } else {                                // Chase: stopwatch
+      ctx.fillStyle = '#ddd';
+      ctx.fillRect(-2, -12, 4, 3);                                              // top button
+      circle(0, 1.5, 8.5, 'rgba(255,255,255,0.15)', '#fff', 2);
+      ctx.strokeStyle = '#ff5a4a';
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(0, 1.5); ctx.lineTo(4, -3); ctx.stroke();    // hand
+      circle(0, 1.5, 1.3, '#fff');
+    }
   }
 
   // 2 / 3 / 4 player radio buttons
@@ -2089,7 +2536,7 @@
   // Top-center board: one pip per fall; 5 falls and you're out.
   function drawScoreboard() {
     const cx = W / 2;
-    const groupW = 104;
+    const groupW = 96;                  // narrow enough that 4 players leave room for the Hats button
     const panelW = players.length * groupW + 16;
     const left = cx - panelW / 2;
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
@@ -2165,11 +2612,14 @@
   const STEP = 1000 / 60;
   let last = performance.now(), acc = 0;
   function frame(now) {
+    // Ask for the next frame first, so an unexpected error can't stop the game for good
+    requestAnimationFrame(frame);
     acc += Math.min(100, now - last);
     last = now;
     readPads();
     assignInputs();
-    if (helpOpen) acc = 0;              // paused while the help screen is open
+    if (hatsOpen) hatsInput();
+    if (helpOpen || hatsOpen) acc = 0;  // paused while the help or hats screen is open
     while (acc >= STEP) {
       const field = live();
       field.forEach(update);
@@ -2193,7 +2643,7 @@
     drawHud();
     drawGameOver();
     drawHelp();
-    requestAnimationFrame(frame);
+    drawHatsScreen();
   }
   requestAnimationFrame(frame);
 })();
