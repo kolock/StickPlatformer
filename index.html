@@ -237,6 +237,7 @@
     bubbleTimer = 180;
     skullTimer = 480;
     puddles = [];
+    flyingHats = [];
   }
 
   // ---------- Input ----------
@@ -255,11 +256,36 @@
     if (e.code === 'Escape' && (helpOpen || hatsOpen)) { helpOpen = hatsOpen = false; keys.clear(); return; }
     if (e.code === 'Enter' && matchOver() && !helpOpen) restartMatch();
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
+    if (e.code === 'KeyF') {             // (and don't let Ctrl+F open the find bar)
+      e.preventDefault();
+      if (!e.repeat) toggleFullscreen();
+    }
   });
   addEventListener('keyup', e => keys.delete(e.code));
-  // Ctrl is a jump key, so Ctrl+W (close tab) is easy to hit by accident and browsers
-  // won't let a page block it. Ask before leaving instead.
+  // Ctrl is a jump key, so Ctrl+W (close tab) is easy to hit by accident and in a normal
+  // window browsers won't let a page block it. Ask before leaving instead...
   addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; });
+
+  // ...and offer full screen: there, Chrome and Edge let the page lock the keyboard,
+  // so Ctrl+W and friends reach the game instead of the browser.
+  // (Leaving full screen then takes a long press of Esc, or F / the button.)
+  const FULL_BTN = { x: W - 50, y: H - 40, w: 40, h: 32 };
+  const keyboardApi = () => (typeof navigator !== 'undefined' && navigator.keyboard) || null;
+  function toggleFullscreen() {
+    if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); return; }
+    const el = document.documentElement;
+    if (!el || !el.requestFullscreen) return;
+    el.requestFullscreen().then(() => {
+      const kb = keyboardApi();
+      if (kb && kb.lock) kb.lock().catch(() => {});
+    }).catch(() => {});
+  }
+  if (document.addEventListener) {
+    document.addEventListener('fullscreenchange', () => {
+      const kb = keyboardApi();
+      if (!document.fullscreenElement && kb && kb.unlock) kb.unlock();
+    });
+  }
   addEventListener('blur', () => keys.clear());
 
   // ---------- Controllers (Xbox and other standard gamepads) ----------
@@ -866,7 +892,8 @@
   ];
   const HATS_KEY = 'stickPlatformerHats';
   let hatsOpen = false;
-  const hatLift = p => (HATS.find(h => h.id === p.hat) || {}).lift || 0;
+  const hatOn = p => p.hat !== 'none' && !p.hatLost;     // wearing a hat right now?
+  const hatLift = p => hatOn(p) ? (HATS.find(h => h.id === p.hat) || {}).lift || 0 : 0;
 
   function saveHats() {
     const out = {};
@@ -927,6 +954,7 @@
       return;
     }
     if (inRect(pt, HATS_BTN)) { openHats(); return; }
+    if (inRect(pt, FULL_BTN)) { toggleFullscreen(); return; }
     if (inRect(pt, HELP_BTN)) { helpOpen = true; keys.clear(); return; }
     if (onMusicBtn(pt)) { cycleMusic(); return; }
     unlockAudio();
@@ -936,7 +964,7 @@
   });
   canvas.addEventListener('mousemove', e => {
     const pt = canvasPoint(e);
-    const hot = helpOpen || hatsOpen || inRect(pt, HELP_BTN) || inRect(pt, HATS_BTN) ||
+    const hot = helpOpen || hatsOpen || inRect(pt, HELP_BTN) || inRect(pt, HATS_BTN) || inRect(pt, FULL_BTN) ||
                 onMusicBtn(pt) || inRect(pt, RESET_BTN) ||
                 COUNT_BTNS.some(b => inRect(pt, b));
     canvas.style.cursor = hot ? 'pointer' : 'default';
@@ -1074,7 +1102,7 @@
       shotFall: false,          // a shot already counted this knock-over as a fall
       climbing: null, climbAnim: 0,
       ladderCool: 0,            // frames before holding up can grab a ladder again
-      hat: 'none', hatL: false, hatR: false,
+      hat: 'none', hatLost: false, hatL: false, hatR: false,
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
@@ -1104,6 +1132,7 @@
     p.safe = SPAWN_SAFE;
     p.shoes = 0;              // ...and your jump shoes
     p.airJumpUsed = false;
+    p.hatLost = false;        // a hat that was shot off comes back
   }
 
   // Keyboard layouts, handed out in this order to the players who don't have a controller.
@@ -1148,6 +1177,7 @@
   const SKULL_EVERY = [600, 900];   // a skull bubble every 10-15 seconds (one at a time)
   let skullTimer = 480;
   let puddles = [];                 // left behind by players who melted
+  let flyingHats = [];              // hats shot off players' heads
 
   newLevel();
 
@@ -1566,6 +1596,40 @@
   }
 
   // ---------- Shots ----------
+  // A shot knocked this player's hat off: it flies off behind them, spinning.
+  // They go without until they lose a life and respawn.
+  function knockHatOff(t) {
+    t.hatLost = true;
+    const f = t.facing;
+    flyingHats.push({
+      kind: t.hat, f, color: t.color,
+      x: centerX(t) + (t.crouch ? f * 5 : 0), y: t.y + 3,     // (x, y) is the brim, where it sat on the head
+      vx: -f * rand(2.5, 3.5), vy: rand(-5, -3.5),
+      angle: 0, spin: -f * rand(0.15, 0.25),
+      landed: false, life: 240,
+    });
+    playPop();
+  }
+
+  function updateFlyingHats() {
+    for (const h of flyingHats) {
+      if (!h.landed) {
+        const prevY = h.y;
+        h.vy = Math.min(MAX_FALL, h.vy + 0.35);
+        h.x += h.vx;
+        h.y += h.vy;
+        h.angle += h.spin;
+        if (h.x < 10 || h.x > W - 10) { h.vx = -h.vx * 0.5; h.x = Math.max(10, Math.min(W - 10, h.x)); }
+        // settles brim-down on a platform it falls onto
+        const pl = h.vy > 0 && platforms.find(q => h.x > q.x && h.x < q.x + q.w &&
+                                                   prevY <= q.y && h.y >= q.y);
+        if (pl) { h.y = pl.y - 2; h.landed = true; h.angle = 0; }
+      }
+      h.life--;
+    }
+    flyingHats = flyingHats.filter(h => h.life > 0 && h.y < H + 60);
+  }
+
   function updateBullets() {
     for (const b of bullets) {
       const x0 = b.x;
@@ -1586,6 +1650,10 @@
                              life: 20, max: 20, size: 3, color: t.color });
           }
           break;
+        }
+        // Passing just over their head (a standing shot over a croucher, say): knocks the hat off
+        if (hatOn(t) && hi >= t.x - 4 && lo <= t.x + t.w + 4 && b.y < t.y && b.y >= t.y - hatLift(t)) {
+          knockHatOff(t);
         }
       }
       if (b.x < -20 || b.x > W + 20) b.dead = true;
@@ -1696,6 +1764,7 @@
       q.life--;
     }
     particles = particles.filter(q => q.life > 0);
+    updateFlyingHats();
     for (const d of puddles) d.life--;
     puddles = puddles.filter(d => d.life > 0);
   }
@@ -1849,7 +1918,7 @@
     const head = (x, y) => {
       ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.arc(x + f * 4, y - 1, 1.8, 0, Math.PI * 2); ctx.fill();
-      drawHat(p.hat, x, y, f);
+      if (!p.hatLost) drawHat(p.hat, x, y, f);
     };
     // Jump shoes on both feet; they dim once the air jump has been used,
     // and turn yellow with 2 jumps left and red with 1 left
@@ -2123,6 +2192,7 @@
     drawScoreboard();
     drawHelpButton();
     drawHatsButton();
+    drawFullscreenButton();
     drawMusicButton();
     drawPlayerCount();
     drawTally();
@@ -2171,6 +2241,50 @@
       path([f * 7, 1, f * 18, 3]);                           // bill, pointing forward
       dot(0, -8, 1.6);                                       // button on top
     }
+    ctx.restore();
+  }
+
+  function drawFlyingHats() {
+    for (const h of flyingHats) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, h.life / 40);      // fades out at the end
+      ctx.translate(h.x, h.y);
+      ctx.rotate(h.angle);
+      ctx.strokeStyle = ctx.fillStyle = h.color;
+      drawHat(h.kind, 0, 6, h.f);                       // drawHat takes the head's center, 6px below the brim
+      ctx.restore();
+    }
+  }
+
+  // Bottom-right: four corner brackets (pointing in once you're already full screen)
+  function drawFullscreenButton() {
+    const b = FULL_BTN;
+    const full = !!document.fullscreenElement;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const a = 9, c = 4;                    // half-size of the frame, length of each corner arm
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      const x = sx * a, y = sy * (a - 2);
+      const d = full ? 1 : -1;             // arms point outward normally, inward when full screen
+      ctx.beginPath();
+      ctx.moveTo(x + d * sx * c, y);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x, y + d * sy * c);
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.save();
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillText(full ? 'F · exit full screen' : 'F · full screen', b.x - 6, b.y + b.h / 2 + 4);
     ctx.restore();
   }
 
@@ -2331,7 +2445,7 @@
     ctx.textAlign = 'center';
     ctx.font = '13px system-ui, sans-serif';
     ctx.fillStyle = 'rgba(255,255,255,0.6)';
-    ctx.fillText('M changes the music  ·  Enter starts a new match after a win  ·  Click or press Esc to close',
+    ctx.fillText('M music  ·  F full screen (stops Ctrl+W closing the tab)  ·  Enter new match after a win  ·  Esc closes',
                  W / 2, py + ph - 20);
     ctx.restore();
   }
@@ -2636,6 +2750,7 @@
     drawLadders();
     drawPlatforms();
     drawPuddles();
+    drawFlyingHats();
     drawBubbles();
     live().forEach(drawPlayer);
     drawBullets();
