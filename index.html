@@ -238,6 +238,7 @@
     skullTimer = 480;
     puddles = [];
     flyingHats = [];
+    meltBubbles = [];
   }
 
   // ---------- Input ----------
@@ -463,6 +464,26 @@
     o.connect(g).connect(audioCtx.destination);
     o.start(t);
     o.stop(t + 0.21);
+  }
+
+  // Tiny, quiet "blip" for melt bubbles popping (no more than one every 60 ms)
+  let lastBlip = 0;
+  function playBlip() {
+    if (!audioCtx) return;
+    const t = audioCtx.currentTime;
+    if (t - lastBlip < 0.06) return;
+    lastBlip = t;
+    const f0 = rand(500, 900);
+    const o = audioCtx.createOscillator();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(f0, t);
+    o.frequency.exponentialRampToValueAtTime(f0 * 1.8, t + 0.05);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.07, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    o.connect(g).connect(audioCtx.destination);
+    o.start(t);
+    o.stop(t + 0.08);
   }
 
   function playPop() {
@@ -1178,6 +1199,8 @@
   let skullTimer = 480;
   let puddles = [];                 // left behind by players who melted
   let flyingHats = [];              // hats shot off players' heads
+  let meltBubbles = [];             // bubbles fizzing off melting players and their puddles
+  let tick = 0;                     // physics steps since the page loaded (for wobbles)
 
   newLevel();
 
@@ -1285,6 +1308,16 @@
 
     if (p.state === 'melting') {       // melting in place, then respawn
       p.vx = 0;
+      // fizz: bubbles off the body and the growing puddle, more as it goes
+      const k = 1 - p.meltTimer / MELT_FRAMES;
+      const foot = p.y + p.h;
+      const fizz = Math.random() < 0.4 + k ? 2 : 1;
+      for (let i = 0; i < fizz; i++) {
+        const onBody = Math.random() < 0.6 * (1 - k);
+        spawnMeltBubble(p.light, p.color,
+          centerX(p) + rand(-1, 1) * (onBody ? 10 : 8 + k * 26),
+          onBody ? foot - rand(4, (1 - k) * STAND_H) : foot - rand(0, 3), 1);
+      }
       if (!p.onGround) {               // hit in mid-air: drop onto whatever is below while melting
         p.vy = Math.min(MAX_FALL, p.vy + GRAVITY);
         p.y += p.vy;
@@ -1297,7 +1330,7 @@
       }
       if (--p.meltTimer <= 0 || p.y > H + 150) {
         // leave the puddle behind for a moment
-        puddles.push({ x: centerX(p), y: p.y + p.h, color: p.color, life: 120, max: 120 });
+        puddles.push({ x: centerX(p), y: p.y + p.h, color: p.color, light: p.light, life: 120, max: 120 });
         respawnOrRemove(p);
       }
       return;
@@ -1756,6 +1789,25 @@
     bubbles = bubbles.filter(b => !b.dead);
   }
 
+  // Melt bubbles rise and wobble while they swell, then pop into a little ring
+  function spawnMeltBubble(fill, edge, x, y, size) {
+    const life = Math.round(rand(18, 45));
+    meltBubbles.push({ x, y, r: rand(0.8, 1.5) * size, maxR: rand(2.5, 5.5) * size,
+                       vy: -rand(0.25, 0.9), wob: rand(0, 6), age: 0, life, pop: 0, fill, edge });
+  }
+
+  function updateMeltBubbles() {
+    for (const b of meltBubbles) {
+      if (b.pop > 0) { b.pop--; continue; }       // popping: just the fading ring
+      b.age++;
+      b.r += (b.maxR - b.r) * 0.08;
+      b.y += b.vy;
+      b.x += Math.sin(b.wob + b.age * 0.3) * 0.3;
+      if (b.age >= b.life) { b.pop = 6; playBlip(); }
+    }
+    meltBubbles = meltBubbles.filter(b => b.age < b.life || b.pop > 0);
+  }
+
   function updateParticles() {
     for (const q of particles) {
       q.x += q.vx;
@@ -1765,7 +1817,11 @@
     }
     particles = particles.filter(q => q.life > 0);
     updateFlyingHats();
-    for (const d of puddles) d.life--;
+    updateMeltBubbles();
+    for (const d of puddles) {                // a left-behind puddle keeps fizzing as it fades
+      if (Math.random() < 0.2 * d.life / d.max) spawnMeltBubble(d.light, d.color, d.x + rand(-24, 24), d.y - rand(0, 3), 0.7);
+      d.life--;
+    }
     puddles = puddles.filter(d => d.life > 0);
   }
 
@@ -2028,10 +2084,54 @@
       ctx.ellipse(x + ox * w, y - oy * h, sw * w, sh * h, 0, 0, Math.PI * 2);
       ctx.fill();
     }
+    // bubbles swelling and shrinking on the surface
+    for (let i = 0; i < 5; i++) {
+      const s = 0.5 + 0.5 * Math.sin(tick * 0.22 + i * 1.9);
+      const br = (1 + 3 * s) * k;
+      if (br < 0.6) continue;
+      const bx = x + (i - 2) * w * 0.38;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(bx, y - h * 0.8, br, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.5)';
+      ctx.beginPath();
+      ctx.arc(bx - br * 0.35, y - h * 0.8 - br * 0.5, br * 0.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.fillStyle = 'rgba(255,255,255,0.35)';                                      // shine
     ctx.beginPath();
     ctx.ellipse(x - w * 0.25, y - h * 0.75, w * 0.25, h * 0.25, 0, 0, Math.PI * 2);
     ctx.fill();
+  }
+
+  function drawMeltBubbles() {
+    ctx.save();
+    for (const b of meltBubbles) {
+      if (b.pop > 0) {                                 // popped: an expanding, fading ring
+        ctx.globalAlpha = b.pop / 6;
+        ctx.strokeStyle = b.fill;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r * (1 + (6 - b.pop) * 0.15), 0, Math.PI * 2);
+        ctx.stroke();
+        continue;
+      }
+      ctx.globalAlpha = 0.75;
+      ctx.fillStyle = b.fill;
+      ctx.strokeStyle = b.edge;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.globalAlpha = 0.9;                           // glint
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(b.x - b.r * 0.35, b.y - b.r * 0.35, Math.max(0.6, b.r * 0.25), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   function drawPuddles() {
@@ -2077,7 +2177,8 @@
       ctx.restore();
       if (k < 0.9) {
         ctx.translate(cx, foot);
-        ctx.scale(1 + k * 0.8, Math.max(0.05, 1 - k * 1.05));
+        const wob = Math.sin(tick * 0.5) * 0.12 * k;      // gloopy wobble as it sinks
+        ctx.scale(1 + k * 0.8 + wob, Math.max(0.05, 1 - k * 1.05 - wob * 0.5));
         ctx.globalAlpha *= 1 - k * 0.6;
         drawFigure(p, 'melt');
       }
@@ -2743,6 +2844,7 @@
       updateBullets();
       updateBubbles();
       updateParticles();
+      tick++;
       tickMatch();
       acc -= STEP;
     }
@@ -2753,6 +2855,7 @@
     drawFlyingHats();
     drawBubbles();
     live().forEach(drawPlayer);
+    drawMeltBubbles();
     drawBullets();
     drawParticles();
     drawHud();
