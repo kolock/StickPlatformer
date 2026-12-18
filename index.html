@@ -54,7 +54,8 @@
   const GUN_SHOTS = 3;
   const MAX_FALLS = 5;
   // What each bubble holds (shares of all bubbles; the total number of bubbles is unchanged)
-  const POWERUP_WEIGHTS = { gun: 0.45, lightning: 0.30, shoes: 0.25 };
+  const POWERUP_WEIGHTS = { gun: 0.35, lightning: 0.25, shoes: 0.20, invis: 0.20 };
+  const INVIS_FRAMES = 600;     // 10 seconds of being invisible
   const AIR_JUMP_V = -11.5;     // jump shoes: the mid-air jump is a little weaker than a normal one
   const SHOE_JUMPS = 5;         // jump shoes wear out after this many air jumps
   const ELECTRIC_FRAMES = 300;  // 5 seconds of being electric
@@ -254,9 +255,10 @@
     if (GAME_KEYS.includes(e.code)) e.preventDefault();
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
+    if (e.code === 'Escape' && powerOpen) { powerOpen = false; keys.clear(); return; }
     if (e.code === 'Escape' && teamsOpen) { closeTeams(); return; }
     if (e.code === 'Escape' && (helpOpen || hatsOpen)) { helpOpen = hatsOpen = false; keys.clear(); return; }
-    if (e.code === 'Enter' && matchOver() && !helpOpen && !teamsOpen) restartMatch();
+    if (e.code === 'Enter' && matchOver() && !helpOpen && !teamsOpen && !powerOpen) restartMatch();
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
     if (e.code === 'KeyF') {             // (and don't let Ctrl+F open the find bar)
       e.preventDefault();
@@ -317,7 +319,8 @@
       };
     });
     if (start && !padStartHeld) {
-      if (teamsOpen) closeTeams();
+      if (powerOpen) powerOpen = false;
+      else if (teamsOpen) closeTeams();
       else if (helpOpen || hatsOpen) helpOpen = hatsOpen = false;
       else if (matchOver()) restartMatch();
     }
@@ -970,6 +973,57 @@
     }
   }
 
+  // ---------- Power-up switches ----------
+  // "Power-ups" button (left of Hats) opens a screen that sets each bubble to on, unlimited or off.
+  // Switching one off also removes any of its bubbles that are floating around.
+  const POWER_BTN = { x: W - 320, y: 8, w: 40, h: 32 };
+  const POWER_LIST = [
+    { kind: 'gun',       label: 'Gun' },
+    { kind: 'lightning', label: 'Lightning' },
+    { kind: 'shoes',     label: 'Jump shoes' },
+    { kind: 'invis',     label: 'Invisibility' },
+    { kind: 'skull',     label: 'Skull' },
+  ];
+  const POWER_KEY = 'stickPlatformerPowerups';
+  let powerOpen = false;
+  const powerOn = {};
+  const unlimited = {};        // per kind: true = no cap on how many can be out at once
+  {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(POWER_KEY)) || {}; } catch (e) {}
+    for (const q of POWER_LIST) powerOn[q.kind] = saved[q.kind] !== false;
+    for (const q of POWER_LIST) unlimited[q.kind] = !!(saved.unlimited && saved.unlimited[q.kind] === true);
+  }
+  const savePower = () => {
+    try { localStorage.setItem(POWER_KEY, JSON.stringify({ ...powerOn, unlimited })); } catch (e) {}
+  };
+  // Each bubble's button cycles on -> unlimited (shown as an infinity sign) -> off
+  const powerMode = k => !powerOn[k] ? 'off' : unlimited[k] ? 'inf' : 'on';
+  const NEXT_MODE = { on: 'inf', inf: 'off', off: 'on' };
+  const MODE_LOOK = {
+    on:  { text: 'ON',  pill: '#2f9e4c', edge: '#5fd47a' },
+    inf: { text: '∞',   pill: '#7a4fd0', edge: '#b79bff' },
+    off: { text: 'OFF', pill: '#7a3030', edge: null },
+  };
+  function setPower(kinds, mode) {
+    for (const k of kinds) { powerOn[k] = mode !== 'off'; unlimited[k] = mode === 'inf'; }
+    bubbles = bubbles.filter(b => powerOn[b.kind]);
+    savePower();
+  }
+  const powerBoxes = () => POWER_LIST.map((q, k) => ({ ...q, x: HP.x + 30 + k * 138, y: HP.y + 120, w: 128, h: 170 }));
+  const POWER_ALL = [
+    { label: 'All on',  mode: 'on',  x: W / 2 - 200, y: HP.y + 330, w: 120, h: 40 },
+    { label: 'All ∞',   mode: 'inf', x: W / 2 - 60,  y: HP.y + 330, w: 120, h: 40 },
+    { label: 'All off', mode: 'off', x: W / 2 + 80,  y: HP.y + 330, w: 120, h: 40 },
+  ];
+  function clickPower(pt) {
+    const box = powerBoxes().find(b => inRect(pt, b));
+    const all = POWER_ALL.find(b => inRect(pt, b));
+    if (box) setPower([box.kind], NEXT_MODE[powerMode(box.kind)]);
+    else if (all) setPower(POWER_LIST.map(q => q.kind), all.mode);
+    else if (!inRect(pt, HP)) powerOpen = false;
+  }
+
   // ---------- Teams (3 and 4 player matches) ----------
   // "Teams" button (bottom left) opens a screen where each player goes solo or joins
   // a team. The last side standing wins. Friendly fire is on: teammates can hurt each other.
@@ -1035,6 +1089,7 @@
   canvas.addEventListener('click', e => {
     const pt = canvasPoint(e);
     if (helpOpen) { helpOpen = false; return; }   // any click closes the help screen
+    if (powerOpen) { clickPower(pt); return; }
     if (teamsOpen) {
       for (const row of teamRows()) {
         const box = row.boxes.find(b => inRect(pt, b));
@@ -1052,6 +1107,7 @@
       return;
     }
     if (inRect(pt, HATS_BTN)) { openHats(); return; }
+    if (inRect(pt, POWER_BTN)) { powerOpen = true; keys.clear(); return; }
     if (teamsAllowed() && inRect(pt, TEAMS_BTN)) { openTeams(); return; }
     if (inRect(pt, FULL_BTN)) { toggleFullscreen(); return; }
     if (inRect(pt, HELP_BTN)) { helpOpen = true; keys.clear(); return; }
@@ -1063,7 +1119,7 @@
   });
   canvas.addEventListener('mousemove', e => {
     const pt = canvasPoint(e);
-    const hot = helpOpen || hatsOpen || teamsOpen || (teamsAllowed() && inRect(pt, TEAMS_BTN)) ||
+    const hot = helpOpen || hatsOpen || teamsOpen || powerOpen || inRect(pt, POWER_BTN) || (teamsAllowed() && inRect(pt, TEAMS_BTN)) ||
                 inRect(pt, HELP_BTN) || inRect(pt, HATS_BTN) || inRect(pt, FULL_BTN) ||
                 onMusicBtn(pt) || inRect(pt, RESET_BTN) ||
                 COUNT_BTNS.some(b => inRect(pt, b));
@@ -1212,6 +1268,7 @@
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
       ammo: 0,
+      invisible: 0,             // frames of invisibility left
       electric: 0, shockTimer: 0, safe: 0,
       shoes: 0, airJumpUsed: false,     // shoes = air jumps left (0 = no shoes)
     };
@@ -1234,6 +1291,7 @@
     p.climbing = null;
     p.ammo = 0;               // falling in loses your gun...
     p.electric = 0;           // ...and your charge
+    p.invisible = 0;          // ...and your invisibility
     p.safe = SPAWN_SAFE;
     p.shoes = 0;              // ...and your jump shoes
     p.airJumpUsed = false;
@@ -1391,6 +1449,7 @@
 
     p.prevBottom = p.y + p.h;
     if (p.electric > 0) p.electric--;
+    if (p.invisible > 0) p.invisible--;
     if (p.safe > 0) p.safe--;
     if (p.ladderCool > 0) p.ladderCool--;
 
@@ -1800,8 +1859,16 @@
   }
 
   // ---------- Power-up bubbles ----------
-  // kind: a power-up picked by POWERUP_WEIGHTS, or 'skull'
-  function spawnBubble(kind = null) {
+  // Random power-up among those switched on, in proportion to their shares (null if none)
+  function pickPower() {
+    const choices = Object.entries(POWERUP_WEIGHTS).filter(([k]) => powerOn[k]);
+    let roll = Math.random() * choices.reduce((sum, [, share]) => sum + share, 0);
+    for (const [k, share] of choices) if ((roll -= share) < 0) return k;
+    return choices.length ? choices[0][0] : null;
+  }
+
+  // kind: one of the power-ups, or 'skull'
+  function spawnBubble(kind) {
     const r = 20;
     const side = Math.floor(Math.random() * 4);
     const along = rand(1.2, 2.2), across = rand(-1.5, 1.5);
@@ -1813,11 +1880,7 @@
     if (Math.abs(b.vx) < 0.5) b.vx = 0.5 * (Math.random() < 0.5 ? -1 : 1);
     if (Math.abs(b.vy) < 0.5) b.vy = 0.5 * (Math.random() < 0.5 ? -1 : 1);
     b.r = r;
-    b.kind = kind || 'gun';
-    let roll = Math.random();
-    if (!kind) for (const [k, share] of Object.entries(POWERUP_WEIGHTS)) {
-      if ((roll -= share) < 0) { b.kind = k; break; }
-    }
+    b.kind = kind;
     b.inside = false;
     b.t = rand(0, 10);
     bubbles.push(b);
@@ -1833,12 +1896,16 @@
     if (!matchOver() && --bubbleTimer <= 0) {
       // More players, more power-ups: 3 players get 50% more (up to 3 out at once), 4 get twice as many (up to 4)
       const more = players.length / 2;
-      if (bubbles.filter(b => b.kind !== 'skull').length < 2 * more) spawnBubble();
+      // The limit only counts, and only holds back, kinds that aren't unlimited. The kind is
+      // picked first, so an unlimited one doesn't take over the spawns that others skip.
+      const kind = pickPower();
+      const limited = bubbles.filter(b => b.kind !== 'skull' && !unlimited[b.kind]).length;
+      if (kind && (unlimited[kind] || limited < 2 * more)) spawnBubble(kind);
       bubbleTimer = Math.round(rand(300, 600) / more);   // every 5-10 s (3.3-6.7 s with 3 players)
     }
     // Skull bubbles come on their own timer, so power-ups spawn just as often as before
     if (!matchOver() && --skullTimer <= 0) {
-      if (!bubbles.some(b => b.kind === 'skull')) spawnBubble('skull');
+      if (powerOn.skull && (unlimited.skull || !bubbles.some(b => b.kind === 'skull'))) spawnBubble('skull');
       skullTimer = Math.round(rand(SKULL_EVERY[0], SKULL_EVERY[1]));
     }
     for (const b of bubbles) {
@@ -1872,6 +1939,8 @@
         } else if (b.kind === 'lightning') {
           p.electric = ELECTRIC_FRAMES;
           playZap(0.3);
+        } else if (b.kind === 'invis') {
+          p.invisible = INVIS_FRAMES;
         } else if (b.kind === 'shoes') {
           p.shoes = SHOE_JUMPS;
           p.airJumpUsed = false;
@@ -1886,7 +1955,7 @@
           particles.push({ x: b.x + Math.cos(a) * b.r, y: b.y + Math.sin(a) * b.r,
                            vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
                            life: 18, max: 18, size: 2.5,
-                           color: { lightning: '#fff19a', shoes: '#b6ffd0', skull: '#b9a6d6' }[b.kind] || '#e0f4ff' });
+                           color: { lightning: '#fff19a', shoes: '#b6ffd0', invis: '#ffffff', skull: '#b9a6d6' }[b.kind] || '#e0f4ff' });
         }
         break;
       }
@@ -2254,7 +2323,13 @@
     }
   }
 
+  // Invisible players aren't drawn at all (name, hat and sparks included). They flicker
+  // for the last 2 seconds, and show up when shocked, melting or once the match is over.
+  const isHidden = p => p.invisible > 0 && p.state !== 'shocked' && p.state !== 'melting' && !matchOver() &&
+                        !(p.invisible < 120 && Math.floor(p.invisible / 6) % 2 === 0);
+
   function drawPlayer(p) {
+    if (isHidden(p)) return;
     let cx = centerX(p);
     const foot = p.y + p.h;
     const electric = p.electric > 0 && p.state !== 'shocked';
@@ -2348,6 +2423,34 @@
     }
   }
 
+  // The picture inside a bubble, centered on the origin
+  function drawPowerIcon(kind) {
+    if (kind === 'skull') drawSkull(0, 0);
+    else if (kind === 'lightning') drawBolt(0, 0, 1.1);
+    else if (kind === 'shoes') drawShoe(1, 6, 1, 1.05);
+    else if (kind === 'invis') drawInvisIcon();
+    else drawGun(-9, 3, 1, 1.1);
+  }
+
+  // Crossed-out eye
+  function drawInvisIcon() {
+    ctx.save();
+    ctx.strokeStyle = '#3a4a5c';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(-12, 0); ctx.quadraticCurveTo(0, -12, 12, 0); ctx.quadraticCurveTo(0, 12, -12, 0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#3a4a5c';
+    ctx.beginPath(); ctx.arc(0, 0, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#e0392b';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.moveTo(-9, 9); ctx.lineTo(9, -9); ctx.stroke();
+    ctx.restore();
+  }
+
   function drawBubbles() {
     for (const b of bubbles) {
       const wob = Math.sin(b.t * 3) * 1.2;
@@ -2357,6 +2460,7 @@
         gun:       ['rgba(180,225,255,0.35)', 'rgba(120,190,255,0.55)'],
         lightning: ['rgba(255,240,150,0.35)', 'rgba(255,210,60,0.55)'],
         shoes:     ['rgba(170,255,200,0.35)', 'rgba(60,200,120,0.55)'],
+        invis:     ['rgba(255,255,255,0.15)', 'rgba(255,255,255,0.35)'],
         skull:     ['rgba(120,90,150,0.45)', 'rgba(40,20,60,0.7)'],
       }[b.kind];
       const g = ctx.createRadialGradient(-6, -6, 2, 0, 0, b.r);
@@ -2370,10 +2474,7 @@
       ctx.strokeStyle = 'rgba(255,255,255,0.9)';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      if (b.kind === 'skull') drawSkull(0, 0);
-      else if (b.kind === 'lightning') drawBolt(0, 0, 1.1);
-      else if (b.kind === 'shoes') drawShoe(1, 6, 1, 1.05);
-      else drawGun(-9, 3, 1, 1.1);
+      drawPowerIcon(b.kind);
       ctx.restore();
     }
   }
@@ -2405,6 +2506,7 @@
     drawScoreboard();
     drawHelpButton();
     drawHatsButton();
+    drawPowerButton();
     if (teamsAllowed()) drawTeamsButton();
     drawFullscreenButton();
     drawMusicButton();
@@ -2498,6 +2600,92 @@
     ctx.textAlign = 'right';
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillText(full ? 'F · exit full screen' : 'F · full screen', b.x - 6, b.y + b.h / 2 + 4);
+    ctx.restore();
+  }
+
+  function drawPowerButton() {
+    const b = POWER_BTN;
+    const anyOn = POWER_LIST.some(q => powerOn[q.kind]);
+    ctx.save();
+    ctx.fillStyle = powerOpen ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+    ctx.globalAlpha = anyOn ? 1 : 0.45;
+    ctx.strokeStyle = '#fff';                       // a bubble with a bolt in it
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(0, 0, 12, 0, Math.PI * 2); ctx.stroke();
+    drawBolt(0, 0, 0.8);
+    if (!anyOn) {                                   // red slash when everything is off
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#ff5a4a';
+      ctx.lineWidth = 3;
+      ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(-12, 10); ctx.lineTo(12, -10); ctx.stroke();
+    }
+    ctx.restore();
+    ctx.save();
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillText('Power-ups', b.x + b.w / 2 - 3, b.y + b.h + 11);
+    ctx.restore();
+  }
+
+  // One box per bubble; each click moves it on to the next mode
+  function drawPowerScreen() {
+    if (!powerOpen) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(20,24,30,0.95)';
+    roundRect(HP.x, HP.y, HP.w, HP.h, 14);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.fillText('Power-ups', HP.x + 30, HP.y + 42);
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.fillText('Choose which bubbles can appear.  ∞ = unlimited: any number can be on screen at once.', HP.x + 30, HP.y + 72);
+    ctx.textAlign = 'center';
+    for (const b of powerBoxes()) {
+      const on = powerOn[b.kind], look = MODE_LOOK[powerMode(b.kind)];
+      const mx = b.x + b.w / 2;
+      ctx.fillStyle = on ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.05)';
+      roundRect(b.x, b.y, b.w, b.h, 10);
+      ctx.fill();
+      if (look.edge) { ctx.strokeStyle = look.edge; ctx.lineWidth = 2.5; ctx.stroke(); }
+      ctx.save();
+      ctx.globalAlpha = on ? 1 : 0.35;
+      ctx.translate(mx, b.y + 46);
+      ctx.scale(1.5, 1.5);
+      ctx.fillStyle = 'rgba(150,200,235,0.6)';
+      ctx.beginPath(); ctx.arc(0, 0, 20, 0, Math.PI * 2); ctx.fill();
+      drawPowerIcon(b.kind);
+      ctx.restore();
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.fillStyle = on ? '#fff' : 'rgba(255,255,255,0.5)';
+      ctx.fillText(b.label, mx, b.y + 106);
+      ctx.fillStyle = look.pill;
+      roundRect(mx - 28, b.y + 120, 56, 28, 14);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      const inf = look.text === '∞';
+      ctx.font = `bold ${inf ? 26 : 13}px system-ui, sans-serif`;
+      ctx.fillText(look.text, mx, b.y + (inf ? 143 : 139));
+    }
+    for (const b of POWER_ALL) {
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      roundRect(b.x, b.y, b.w, b.h, 10);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.fillText(b.label, b.x + b.w / 2, b.y + 26);
+    }
+    ctx.font = '13px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText('Click a bubble to change it: ON, ∞, OFF  ·  Click outside or press Esc to close', W / 2, HP.y + HP.h - 16);
     ctx.restore();
   }
 
@@ -2707,7 +2895,7 @@
       ctx.fillText(text.toUpperCase(), lx, y);
     };
     const line = (text, color = '#e8e8e8', label = null) => {
-      y += 19;
+      y += 18;
       ctx.font = '14px system-ui, sans-serif';
       let x = lx;
       if (label) {
@@ -2743,6 +2931,7 @@
     line('• Gun: 3 shots. A hit counts as a fall and sends a rival back to their start.');
     line(`• Lightning: for ${ELECTRIC_FRAMES / 60} seconds, one touch shocks a rival and costs them a fall.`);
     line('• Skull: avoid it! Touching one costs a life and sends you back to your start.');
+    line(`• Invisibility: nobody can see you for ${INVIS_FRAMES / 60} seconds, not even you.`);
     line(`• Shoes: an extra jump in mid-air, ${SHOE_JUMPS} times. They turn yellow with 2 left, red with 1.`);
 
     ctx.textAlign = 'center';
@@ -2952,10 +3141,10 @@
 
   // Top-center board: one pip per fall; 5 falls and you're out.
   function drawScoreboard() {
-    const cx = W / 2;
-    const groupW = 96;                  // narrow enough that 4 players leave room for the Hats button
+    const groupW = 92;                  // narrow enough that 4 players fit between the buttons
     const panelW = players.length * groupW + 16;
-    const left = cx - panelW / 2;
+    const left = Math.min(W / 2 - panelW / 2, POWER_BTN.x - 4 - panelW);   // centered, unless it would hit the buttons
+    const cx = left + panelW / 2;
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
     roundRect(left, 6, panelW, 36, 10);
     ctx.fill();
@@ -2973,11 +3162,11 @@
       ctx.fillText(p.name, gx, 35);
       if (teamOf(p)) {                  // team-colored underline
         ctx.fillStyle = TEAMS[teamOf(p)].light;
-        ctx.fillRect(gx, 38.5, 88, 2.5);
+        ctx.fillRect(gx, 38.5, 86, 2.5);
       }
       for (let i = 0; i < MAX_FALLS; i++) {
         ctx.beginPath();
-        ctx.arc(gx + 32 + i * 14, 31, 5.5, 0, Math.PI * 2);
+        ctx.arc(gx + 29 + i * 13, 31, 5, 0, Math.PI * 2);
         ctx.lineWidth = 1.5;
         if (i < p.falls) {
           ctx.fillStyle = p.color;
@@ -2994,8 +3183,8 @@
         ctx.fillStyle = '#ff5a4a';
         ctx.strokeStyle = 'rgba(0,0,0,0.8)';
         ctx.lineWidth = 3;
-        ctx.strokeText('OUT', gx + 60, 35);
-        ctx.fillText('OUT', gx + 60, 35);
+        ctx.strokeText('OUT', gx + 55, 35);
+        ctx.fillText('OUT', gx + 55, 35);
       }
     });
   }
@@ -3043,7 +3232,7 @@
     assignInputs();
     if (hatsOpen) hatsInput();
     if (teamsOpen) teamsInput();
-    if (helpOpen || hatsOpen || teamsOpen) acc = 0;  // paused while one of these screens is open
+    if (helpOpen || hatsOpen || teamsOpen || powerOpen) acc = 0;  // paused while one of these screens is open
     while (acc >= STEP) {
       const field = live();
       field.forEach(update);
@@ -3071,6 +3260,7 @@
     drawGameOver();
     drawHelp();
     drawHatsScreen();
+    drawPowerScreen();
     drawTeamsScreen();
   }
   requestAnimationFrame(frame);
