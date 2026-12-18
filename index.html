@@ -913,8 +913,13 @@
   ];
   const HATS_KEY = 'stickPlatformerHats';
   let hatsOpen = false;
-  const hatOn = p => p.hat !== 'none' && !p.hatLost;     // wearing a hat right now?
-  const hatLift = p => hatOn(p) ? (HATS.find(h => h.id === p.hat) || {}).lift || 0 : 0;
+  // The hat on this player's head right now, or null: one picked up off the ground
+  // (which keeps its original color), otherwise their own unless it was knocked off
+  const wornHat = p => p.foundHat || (p.hat !== 'none' && !p.hatLost ? { kind: p.hat, color: p.color } : null);
+  const hatLift = p => {
+    const worn = wornHat(p);
+    return worn ? (HATS.find(h => h.id === worn.kind) || {}).lift || 0 : 0;
+  };
 
   function saveHats() {
     const out = {};
@@ -1116,14 +1121,14 @@
       w: 22, h: STAND_H,
       x: 0, y: 0, vx: 0, vy: 0, prevBottom: 0,
       onGround: false, coyote: 0, jumpBuf: 0,
-      jumpHeld: false, downHeld: false, useHeld: false,
+      jumpHeld: false, downHeld: false, useHeld: false, moveHeld: 0,
       dropTimer: 0, anim: 0,
       crouch: false, stun: 0,
       roll: 0, rollDir: 1, rollAngle: 0, rollLen: 1, vault: false,
       shotFall: false,          // a shot already counted this knock-over as a fall
       climbing: null, climbAnim: 0,
       ladderCool: 0,            // frames before holding up can grab a ladder again
-      hat: 'none', hatLost: false, hatL: false, hatR: false,
+      hat: 'none', hatLost: false, foundHat: null, hatL: false, hatR: false,
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
@@ -1153,7 +1158,8 @@
     p.safe = SPAWN_SAFE;
     p.shoes = 0;              // ...and your jump shoes
     p.airJumpUsed = false;
-    p.hatLost = false;        // a hat that was shot off comes back
+    p.hatLost = false;        // back to your own hat
+    p.foundHat = null;
   }
 
   // Keyboard layouts, handed out in this order to the players who don't have a controller.
@@ -1299,7 +1305,9 @@
     const jumpPressed = jump && !p.jumpHeld;
     const downPressed = down && !p.downHeld;
     const usePressed = use && !p.useHeld;
-    p.jumpHeld = jump; p.downHeld = down; p.useHeld = use;
+    const move = (right ? 1 : 0) - (left ? 1 : 0);
+    const movePressed = move !== 0 && move !== p.moveHeld;   // a direction was just pressed
+    p.jumpHeld = jump; p.downHeld = down; p.useHeld = use; p.moveHeld = move;
 
     p.prevBottom = p.y + p.h;
     if (p.electric > 0) p.electric--;
@@ -1363,11 +1371,13 @@
         return;
       }
 
-      const input = (right ? 1 : 0) - (left ? 1 : 0);
+      const input = move;
 
-      // Roll: crouching while running forward
-      if (p.roll === 0 && downPressed && p.onGround && p.stun === 0 && input !== 0 &&
-          Math.sign(p.vx) === input && Math.abs(p.vx) > ROLL_MIN_SPEED) {
+      // Roll: crouching while running forward, or pressing forward while crouched
+      // (pressing backward while crouched just turns around)
+      const runRoll = downPressed && Math.sign(p.vx) === input && Math.abs(p.vx) > ROLL_MIN_SPEED;
+      const crouchRoll = p.crouch && down && movePressed && input === p.facing;
+      if (p.roll === 0 && p.onGround && p.stun === 0 && input !== 0 && (runRoll || crouchRoll)) {
         p.roll = p.rollLen = ROLL_FRAMES;
         p.rollDir = input;
         p.rollAngle = 0;
@@ -1629,17 +1639,22 @@
   }
 
   // ---------- Shots ----------
-  // A shot knocked this player's hat off: it flies off behind them, spinning.
-  // They go without until they lose a life and respawn.
+  // This player's hat comes off and flies behind them, spinning. It stays where it
+  // lands until someone picks it up or the match ends. They go without until they
+  // run over a hat, or lose a life and respawn with their own.
   function knockHatOff(t) {
+    const worn = wornHat(t);
+    if (!worn) return;
     t.hatLost = true;
+    t.foundHat = null;
     const f = t.facing;
     flyingHats.push({
-      kind: t.hat, f, color: t.color,
+      kind: worn.kind, f, color: worn.color,
       x: centerX(t) + (t.crouch ? f * 5 : 0), y: t.y + 3,     // (x, y) is the brim, where it sat on the head
       vx: -f * rand(2.5, 3.5), vy: rand(-5, -3.5),
       angle: 0, spin: -f * rand(0.15, 0.25),
-      landed: false, life: 240,
+      landed: false,
+      from: t,       // can't pick it straight back up until they've been clear of it
     });
     playPop();
   }
@@ -1658,9 +1673,19 @@
                                                    prevY <= q.y && h.y >= q.y);
         if (pl) { h.y = pl.y - 2; h.landed = true; h.angle = 0; }
       }
-      h.life--;
     }
-    flyingHats = flyingHats.filter(h => h.life > 0 && h.y < H + 60);
+    // Running over a hat on the ground puts it on. A hat already on your head comes off behind you.
+    for (const h of flyingHats.filter(q => q.landed)) {
+      const touches = p => Math.abs(centerX(p) - h.x) < p.w / 2 + 8 && h.y > p.y && h.y < p.y + p.h + 4;
+      if (h.from && !touches(h.from)) h.from = null;
+      const p = live().find(q => q !== h.from && q.state === 'normal' && !q.falling && !q.climbing && touches(q));
+      if (!p) continue;
+      h.taken = true;
+      knockHatOff(p);
+      p.foundHat = { kind: h.kind, color: h.color };
+      playPop();
+    }
+    flyingHats = flyingHats.filter(h => !h.taken && h.y < H + 60);
   }
 
   function updateBullets() {
@@ -1685,7 +1710,7 @@
           break;
         }
         // Passing just over their head (a standing shot over a croucher, say): knocks the hat off
-        if (hatOn(t) && hi >= t.x - 4 && lo <= t.x + t.w + 4 && b.y < t.y && b.y >= t.y - hatLift(t)) {
+        if (wornHat(t) && hi >= t.x - 4 && lo <= t.x + t.w + 4 && b.y < t.y && b.y >= t.y - hatLift(t)) {
           knockHatOff(t);
         }
       }
@@ -1974,7 +1999,13 @@
     const head = (x, y) => {
       ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
       ctx.beginPath(); ctx.arc(x + f * 4, y - 1, 1.8, 0, Math.PI * 2); ctx.fill();
-      if (!p.hatLost) drawHat(p.hat, x, y, f);
+      const worn = wornHat(p);
+      if (worn) {
+        ctx.save();
+        if (p.foundHat) ctx.strokeStyle = ctx.fillStyle = worn.color;   // someone else's hat keeps its color
+        drawHat(worn.kind, x, y, f);
+        ctx.restore();
+      }
     };
     // Jump shoes on both feet; they dim once the air jump has been used,
     // and turn yellow with 2 jumps left and red with 1 left
@@ -2348,7 +2379,6 @@
   function drawFlyingHats() {
     for (const h of flyingHats) {
       ctx.save();
-      ctx.globalAlpha = Math.min(1, h.life / 40);      // fades out at the end
       ctx.translate(h.x, h.y);
       ctx.rotate(h.angle);
       ctx.strokeStyle = ctx.fillStyle = h.color;
@@ -2507,7 +2537,7 @@
       ctx.fillText(text.toUpperCase(), lx, y);
     };
     const line = (text, color = '#e8e8e8', label = null) => {
-      y += 21;
+      y += 19;
       ctx.font = '14px system-ui, sans-serif';
       let x = lx;
       if (label) {
@@ -2535,7 +2565,9 @@
     line('• Crouch + jump drops you down through a platform.');
     line('• Hold climb (number pad: jump) at a ladder to climb it; press crouch on top of one to climb down.');
     line('• Running into a crouching player trips you, and standing shots fly over them.');
-    line('• Crouch while running to roll: a roll trips standing players and flips over crouched ones.');
+    line('• To roll, crouch while running or press forward while crouched.');
+    line('• A roll trips standing players and flips over crouched ones.');
+    line('• A shot just over your head knocks your hat off. Run over a hat to wear it.');
 
     heading('Power-up bubbles');
     line('• Gun: 3 shots. A hit counts as a fall and sends a rival back to their start.');
