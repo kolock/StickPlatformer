@@ -254,8 +254,9 @@
     if (GAME_KEYS.includes(e.code)) e.preventDefault();
     keys.add(e.code);
     unlockAudio();   // browsers only allow sound after a key press
+    if (e.code === 'Escape' && teamsOpen) { closeTeams(); return; }
     if (e.code === 'Escape' && (helpOpen || hatsOpen)) { helpOpen = hatsOpen = false; keys.clear(); return; }
-    if (e.code === 'Enter' && matchOver() && !helpOpen) restartMatch();
+    if (e.code === 'Enter' && matchOver() && !helpOpen && !teamsOpen) restartMatch();
     if (e.code === 'KeyM' && !e.repeat) cycleMusic();
     if (e.code === 'KeyF') {             // (and don't let Ctrl+F open the find bar)
       e.preventDefault();
@@ -316,7 +317,8 @@
       };
     });
     if (start && !padStartHeld) {
-      if (helpOpen || hatsOpen) helpOpen = hatsOpen = false;
+      if (teamsOpen) closeTeams();
+      else if (helpOpen || hatsOpen) helpOpen = hatsOpen = false;
       else if (matchOver()) restartMatch();
     }
     padStartHeld = start;
@@ -968,9 +970,79 @@
     }
   }
 
+  // ---------- Teams (3 and 4 player matches) ----------
+  // "Teams" button (bottom left) opens a screen where each player goes solo or joins
+  // a team. The last side standing wins. Friendly fire is on: teammates can hurt each other.
+  const TEAMS_BTN = { x: 10, y: H - 40, w: 40, h: 32 };
+  const TEAMS = {
+    A: { color: '#8e3fd1', light: '#cf9bff' },
+    B: { color: '#00857c', light: '#4fe3d6' },
+  };
+  const TEAM_CHOICES = [null, 'A', 'B'];
+  const TEAMS_KEY = 'stickPlatformerTeams';
+  let teamsOpen = false, teamsBefore = '';
+  const teamsAllowed = () => players.length >= 3;
+  // Everyone on one team would leave nobody to play against, so that counts as no teams
+  const allOneTeam = () => !!players[0].team && players.every(p => p.team === players[0].team);
+  const teamOf = p => teamsAllowed() && !allOneTeam() ? p.team : null;
+  // Who a player is fighting for: their team, or just themselves
+  const sideOf = p => teamOf(p) || p.name;
+  const sameSide = (a, b) => sideOf(a) === sideOf(b);
+  const teamKey = () => players.map(p => p.team || '-').join('');
+
+  function saveTeams() {
+    const out = {};
+    for (const p of allPlayers) out[p.name] = p.team;
+    try { localStorage.setItem(TEAMS_KEY, JSON.stringify(out)); } catch (e) {}
+  }
+  function loadTeams() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(TEAMS_KEY)) || {}; } catch (e) {}
+    for (const p of allPlayers) p.team = TEAM_CHOICES.includes(saved[p.name]) ? saved[p.name] : null;
+  }
+  function openTeams() {
+    teamsOpen = true;
+    teamsBefore = teamKey();
+    keys.clear();
+    for (const p of players) { p.hatL = true; p.hatR = true; }   // let go of left / right first
+  }
+  // Changing the teams starts a fresh match
+  function closeTeams() {
+    teamsOpen = false;
+    keys.clear();
+    if (teamKey() !== teamsBefore) restartMatch();
+  }
+  function teamRows() {
+    const rowH = Math.min(84, (HP.h - 120) / players.length);
+    return players.map((p, r) => {
+      const y = HP.y + 64 + r * rowH;
+      return { p, y, h: rowH,
+               boxes: TEAM_CHOICES.map((team, k) => ({ team, x: HP.x + 150 + k * 190, y: y + 6, w: 176, h: rowH - 14 })) };
+    });
+  }
+  // Called every frame while the teams screen is open
+  function teamsInput() {
+    const n = TEAM_CHOICES.length;
+    for (const p of players) {
+      const inp = playerInput(p);
+      const step = (inp.right && !p.hatR ? 1 : 0) - (inp.left && !p.hatL ? 1 : 0);
+      if (step) { p.team = TEAM_CHOICES[(TEAM_CHOICES.indexOf(p.team) + step + n) % n]; saveTeams(); }
+      p.hatL = inp.left;
+      p.hatR = inp.right;
+    }
+  }
+
   canvas.addEventListener('click', e => {
     const pt = canvasPoint(e);
     if (helpOpen) { helpOpen = false; return; }   // any click closes the help screen
+    if (teamsOpen) {
+      for (const row of teamRows()) {
+        const box = row.boxes.find(b => inRect(pt, b));
+        if (box) { row.p.team = box.team; saveTeams(); return; }
+      }
+      if (!inRect(pt, HP)) closeTeams();
+      return;
+    }
     if (hatsOpen) {
       for (const row of hatRows()) {
         const box = row.boxes.find(b => inRect(pt, b));
@@ -980,6 +1052,7 @@
       return;
     }
     if (inRect(pt, HATS_BTN)) { openHats(); return; }
+    if (teamsAllowed() && inRect(pt, TEAMS_BTN)) { openTeams(); return; }
     if (inRect(pt, FULL_BTN)) { toggleFullscreen(); return; }
     if (inRect(pt, HELP_BTN)) { helpOpen = true; keys.clear(); return; }
     if (onMusicBtn(pt)) { cycleMusic(); return; }
@@ -990,25 +1063,27 @@
   });
   canvas.addEventListener('mousemove', e => {
     const pt = canvasPoint(e);
-    const hot = helpOpen || hatsOpen || inRect(pt, HELP_BTN) || inRect(pt, HATS_BTN) || inRect(pt, FULL_BTN) ||
+    const hot = helpOpen || hatsOpen || teamsOpen || (teamsAllowed() && inRect(pt, TEAMS_BTN)) ||
+                inRect(pt, HELP_BTN) || inRect(pt, HATS_BTN) || inRect(pt, FULL_BTN) ||
                 onMusicBtn(pt) || inRect(pt, RESET_BTN) ||
                 COUNT_BTNS.some(b => inRect(pt, b));
     canvas.style.cursor = hot ? 'pointer' : 'default';
   });
 
   // ---------- Match / score ----------
-  // Elimination: falling in 5 times knocks you out; the last player left wins.
-  // If the last players left are all knocked out within TIE_WINDOW frames of
+  // Elimination: falling in 5 times knocks you out; the last side left (a team, or a
+  // solo player) wins. If the last sides left are all knocked out within TIE_WINDOW frames of
   // each other, the match is a tie between them.
   const TIE_WINDOW = 30;   // half a second
-  let winner = null;       // set to the winning player when only one is left
+  let winners = null;      // the winning player, or everyone on the winning team
+  let winTeam = null;      // that team's letter, if a team won
   let tied = null;         // or, after a tie, the players who tied
-  let finalists = null;    // players still in when the last-but-one went out
+  let finalists = null;    // everyone on the last two sides
   let pendingEnd = 0;      // frames left before the result is declared
-  const matchOver = () => !!(winner || tied);
+  const matchOver = () => !!(winners || tied);
 
   // All-time tally of match wins and losses per player, saved in the browser.
-  // The winner of a match gets a win; everyone else in that match gets a loss.
+  // The winner of a match (or the whole winning team) gets a win; everyone else in that match gets a loss.
   const TALLY_KEY = 'stickPlatformerTally';
   const emptyTally = () => ({ P1: { w: 0, l: 0 }, P2: { w: 0, l: 0 }, P3: { w: 0, l: 0 }, P4: { w: 0, l: 0 } });
   let tally = emptyTally();
@@ -1047,12 +1122,13 @@
     if (p.falls >= MAX_FALLS && !p.out && !matchOver()) {
       p.out = true;                         // finishes falling / frying, then leaves the field
       const left = players.filter(o => !o.out);
-      if (left.length === 1 && !pendingEnd) {
-        // One player left: give them a moment in case they go out too (a tie)
-        finalists = [p, left[0]];
+      const lastSide = left.length > 0 && left.every(o => sameSide(o, left[0]));
+      if (lastSide && !sameSide(p, left[0]) && !pendingEnd) {
+        // One side left: give them a moment in case they go out too (a tie)
+        finalists = players.filter(o => sameSide(o, p) || sameSide(o, left[0]));
         pendingEnd = TIE_WINDOW;
       } else if (left.length === 0) {
-        if (!finalists) finalists = [p];
+        if (!finalists) finalists = players.filter(o => sameSide(o, p));
         endMatch();
       }
     }
@@ -1063,14 +1139,15 @@
     if (pendingEnd > 0 && --pendingEnd === 0 && !matchOver()) endMatch();
   }
 
-  // A win if one player is left; a tie between the finalists if nobody is.
+  // A win if one side is left (teammates who went out earlier win too); a tie between the finalists if nobody is.
   // Tied players get neither a win nor a loss; everyone else in the match gets a loss.
   function endMatch() {
     pendingEnd = 0;
     const left = players.filter(o => !o.out);
-    if (left.length === 1) {
-      winner = left[0];
-      for (const o of players) tally[o.name][o === winner ? 'w' : 'l']++;
+    if (left.length > 0) {
+      winners = players.filter(o => sameSide(o, left[0]));
+      winTeam = teamOf(left[0]);
+      for (const o of players) tally[o.name][winners.includes(o) ? 'w' : 'l']++;
     } else {
       tied = finalists;
       for (const o of players) if (!tied.includes(o)) tally[o.name].l++;
@@ -1080,7 +1157,8 @@
   }
 
   function restartMatch() {
-    winner = null;
+    winners = null;
+    winTeam = null;
     tied = null;
     finalists = null;
     pendingEnd = 0;
@@ -1128,6 +1206,7 @@
       shotFall: false,          // a shot already counted this knock-over as a fall
       climbing: null, climbAnim: 0,
       ladderCool: 0,            // frames before holding up can grab a ladder again
+      team: null,               // null = solo, or 'A' / 'B' (see Teams)
       hat: 'none', hatLost: false, foundHat: null, hatL: false, hatR: false,
       state: 'normal',          // 'normal' | 'tumble' | 'down'
       angle: 0, fallDir: 1, downTimer: 0,
@@ -1184,6 +1263,7 @@
   ];
   let players = allPlayers.slice(0, playerCount);   // players in the current match
   loadHats();
+  loadTeams();
 
   // Controllers take P1, P2, ... in the order they connected; everyone after that
   // gets the next keyboard layout. Re-checked every frame, so plugging in a
@@ -2248,6 +2328,7 @@
     ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(p.name, cx, tagY);
+    if (teamOf(p)) drawTeamBadge(teamOf(p), cx - 18, tagY - 4.5, 6.5);
 
     // seconds of charge left, next to the name
     if (electric) {
@@ -2324,6 +2405,7 @@
     drawScoreboard();
     drawHelpButton();
     drawHatsButton();
+    if (teamsAllowed()) drawTeamsButton();
     drawFullscreenButton();
     drawMusicButton();
     drawPlayerCount();
@@ -2435,6 +2517,94 @@
     ctx.textAlign = 'center';
     ctx.fillStyle = 'rgba(0,0,0,0.6)';
     ctx.fillText('Hats', b.x + b.w / 2, b.y + b.h + 11);
+    ctx.restore();
+  }
+
+  // A team's letter on a disc in its color
+  function drawTeamBadge(team, x, y, r) {
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = TEAMS[team].color;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold ${Math.round(r * 1.5)}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillText(team, x, y + r * 0.53);
+    ctx.restore();
+  }
+
+  // "P1 + P3  vs  P2  vs  P4", or a note when there are no teams
+  function teamsText() {
+    if (allOneTeam()) return 'Free-for-all (everyone is on one team)';
+    if (!players.some(p => teamOf(p))) return 'Free-for-all';
+    const sides = [...new Set(players.map(sideOf))];
+    return sides.map(s => players.filter(p => sideOf(p) === s).map(p => p.name).join(' + ')).join('  vs  ');
+  }
+
+  function drawTeamsButton() {
+    const b = TEAMS_BTN;
+    ctx.save();
+    ctx.fillStyle = teamsOpen ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.5)';
+    roundRect(b.x, b.y, b.w, b.h, 8);
+    ctx.fill();
+    drawTeamBadge('A', b.x + 12, b.y + b.h / 2, 7);
+    drawTeamBadge('B', b.x + 28, b.y + b.h / 2, 7);
+    ctx.font = '10px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillText('Teams · ' + teamsText(), b.x + b.w + 6, b.y + b.h / 2 + 4);
+    ctx.restore();
+  }
+
+  // One row per player: solo, team A or team B
+  function drawTeamsScreen() {
+    if (!teamsOpen) return;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(20,24,30,0.95)';
+    roundRect(HP.x, HP.y, HP.w, HP.h, 14);
+    ctx.fill();
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 24px system-ui, sans-serif';
+    ctx.fillText('Teams', HP.x + 30, HP.y + 42);
+    for (const row of teamRows()) {
+      ctx.textAlign = 'left';
+      ctx.font = 'bold 18px system-ui, sans-serif';
+      ctx.fillStyle = row.p.light;
+      ctx.fillText(row.p.name, HP.x + 30, row.y + row.h / 2 + 5);
+      for (const b of row.boxes) {
+        const sel = b.team === row.p.team;
+        ctx.fillStyle = sel ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.05)';
+        roundRect(b.x, b.y, b.w, b.h, 8);
+        ctx.fill();
+        if (sel) {
+          ctx.strokeStyle = b.team ? TEAMS[b.team].light : '#fff';
+          ctx.lineWidth = 2.5;
+          ctx.stroke();
+        }
+        const my = b.y + b.h / 2;
+        if (b.team) drawTeamBadge(b.team, b.x + 45, my, 12);
+        ctx.textAlign = 'center';
+        ctx.font = (sel ? 'bold ' : '') + '15px system-ui, sans-serif';
+        ctx.fillStyle = sel ? '#fff' : 'rgba(255,255,255,0.6)';
+        ctx.fillText(b.team ? 'Team ' + b.team : 'Solo', b.x + b.w / 2 + (b.team ? 12 : 0), my + 5);
+      }
+    }
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd400';
+    ctx.fillText(teamsText(), W / 2, HP.y + HP.h - 38);
+    ctx.font = '13px system-ui, sans-serif';
+    ctx.fillStyle = 'rgba(255,255,255,0.6)';
+    ctx.fillText('Click, or use your own left / right  ·  Click outside or press Esc to close  ·  Changes start a new match',
+                 W / 2, HP.y + HP.h - 16);
     ctx.restore();
   }
 
@@ -2561,7 +2731,7 @@
          'rgba(255,255,255,0.6)');
 
     heading('Rules');
-    line(`• Fall off the bottom ${MAX_FALLS} times and you're out. The last player left wins.`);
+    line(`• Fall off the bottom ${MAX_FALLS} times and you're out. The last player${teamsAllowed() ? ' or team' : ''} left wins.`);
     line('• Crouch + jump drops you down through a platform.');
     line('• Hold climb (number pad: jump) at a ladder to climb it; press crouch on top of one to climb down.');
     line('• Running into a crouching player trips you, and standing shots fly over them.');
@@ -2801,6 +2971,10 @@
       ctx.font = 'bold 13px system-ui, sans-serif';
       ctx.fillStyle = p.light;
       ctx.fillText(p.name, gx, 35);
+      if (teamOf(p)) {                  // team-colored underline
+        ctx.fillStyle = TEAMS[teamOf(p)].light;
+        ctx.fillRect(gx, 38.5, 88, 2.5);
+      }
       for (let i = 0; i < MAX_FALLS; i++) {
         ctx.beginPath();
         ctx.arc(gx + 32 + i * 14, 31, 5.5, 0, Math.PI * 2);
@@ -2832,19 +3006,21 @@
     ctx.fillRect(0, 0, W, H);
     ctx.textAlign = 'center';
     ctx.font = 'bold 64px system-ui, sans-serif';
-    ctx.fillStyle = winner ? winner.color : '#ffd400';
+    ctx.fillStyle = winTeam ? TEAMS[winTeam].color : winners ? winners[0].color : '#ffd400';
     ctx.strokeStyle = '#fff';
     ctx.lineWidth = 3;
-    const title = winner ? `${winner.name} WINS!` : "IT'S A TIE!";
+    const title = winTeam ? `TEAM ${winTeam} WINS!` : winners ? `${winners[0].name} WINS!` : "IT'S A TIE!";
     ctx.strokeText(title, W / 2, H / 2 - 10);
     ctx.fillText(title, W / 2, H / 2 - 10);
     ctx.font = '22px system-ui, sans-serif';
     ctx.fillStyle = '#fff';
     let sub;
-    if (tied) {
+    if (winTeam) {
+      sub = winners.map(p => p.name).join(' and ');
+    } else if (tied) {
       sub = `${tied.map(p => p.name).join(' and ')} went out together`;
     } else {
-      const losers = players.filter(p => p !== winner);
+      const losers = players.filter(p => !winners.includes(p));
       sub = losers.length === 1 ? `${losers[0].name} fell in ${MAX_FALLS} times` : 'Last one standing!';
     }
     ctx.fillText(sub, W / 2, H / 2 + 30);
@@ -2866,7 +3042,8 @@
     readPads();
     assignInputs();
     if (hatsOpen) hatsInput();
-    if (helpOpen || hatsOpen) acc = 0;  // paused while the help or hats screen is open
+    if (teamsOpen) teamsInput();
+    if (helpOpen || hatsOpen || teamsOpen) acc = 0;  // paused while one of these screens is open
     while (acc >= STEP) {
       const field = live();
       field.forEach(update);
@@ -2894,6 +3071,7 @@
     drawGameOver();
     drawHelp();
     drawHatsScreen();
+    drawTeamsScreen();
   }
   requestAnimationFrame(frame);
 })();
