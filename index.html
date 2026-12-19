@@ -1197,6 +1197,8 @@
 
   // A win if one side is left (teammates who went out earlier win too); a tie between the finalists if nobody is.
   // Tied players get neither a win nor a loss; everyone else in the match gets a loss.
+  const DANCES = ['wave', 'floss', 'cabbage', 'egyptian'];
+  const isDancing = p => !!winners && !p.out && p.state === 'normal' && p.onGround;
   function endMatch() {
     pendingEnd = 0;
     const left = players.filter(o => !o.out);
@@ -1204,6 +1206,11 @@
       winners = players.filter(o => sameSide(o, left[0]));
       winTeam = teamOf(left[0]);
       for (const o of players) tally[o.name][winners.includes(o) ? 'w' : 'l']++;
+      for (const o of left) {               // each winner still standing does a random dance
+        o.dance = DANCES[Math.floor(Math.random() * DANCES.length)];
+        o.danceT = 0;
+        o.climbing = null;                  // let go of a ladder: dancing is done on the ground
+      }
     } else {
       tied = finalists;
       for (const o of players) if (!tied.includes(o)) tally[o.name].l++;
@@ -1268,6 +1275,7 @@
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
       ammo: 0,
+      dance: 'wave', danceT: 0, // victory dance, and how many frames into it
       invisible: 0,             // frames of invisibility left
       electric: 0, shockTimer: 0, safe: 0,
       shoes: 0, airJumpUsed: false,     // shoes = air jumps left (0 = no shoes)
@@ -1449,7 +1457,12 @@
 
     p.prevBottom = p.y + p.h;
     if (p.electric > 0) p.electric--;
+    if (isDancing(p)) {
+      p.danceT++;
+      if (p.dance === 'egyptian' && p.danceT % 126 === 0) p.facing = -p.facing;   // turn and walk back
+    }
     if (p.invisible > 0) p.invisible--;
+    if (usePressed) p.invisible = 0;       // the use key makes you reappear early
     if (p.safe > 0) p.safe--;
     if (p.ladderCool > 0) p.ladderCool--;
 
@@ -1924,7 +1937,7 @@
       for (const p of live()) {
         if (p.state !== 'normal' || p.falling || !circleHitsRect(b, p)) continue;
         if (b.kind === 'skull') {
-          if (p.safe > 0) continue;       // just respawned: the skull passes through
+          if (p.safe > 0 || matchOver()) continue;   // just respawned, or dancing: the skull passes through
           onFall(p);                      // costs a life (and a scream)...
           // ...then you melt into a puddle and start over (or leave, if that was the 5th)
           p.state = 'melting';
@@ -2191,6 +2204,70 @@
       return;
     }
 
+    if (pose === 'dance') {
+      const t = p.danceT;
+      const shY = neckY + 4;                          // shoulder height
+      if (p.dance === 'wave') {
+        // Arms straight out; a bump travels from the left hand, through the shoulders,
+        // to the right hand and back again
+        const c = -26 * Math.cos(t * 0.065);
+        const lift = x => 13 * Math.exp(-(((x - c) / 8) ** 2));
+        const bob = lift(0) * 0.35;
+        const arms = [];
+        for (let x = -22; x <= 22; x += 2) arms.push(x, shY - lift(x));
+        head(c * 0.08, -49 - bob);
+        seg([0, neckY - bob, 0, hipY]);
+        seg(arms);
+        seg([0, hipY, -7, 0]);
+        seg([0, hipY, 7, 0]);
+        shoes([-7, 0], [7, 0]);
+      } else if (p.dance === 'floss') {
+        // Straight arms snap to one side while the hips snap to the other; on every
+        // other swing one arm goes behind the back (drawn closer in)
+        const swing = Math.sin(t * 0.2);
+        const d = Math.sign(swing) * Math.sqrt(Math.abs(swing));
+        const behind = Math.floor(t * 0.2 / Math.PI) % 4 < 2;
+        const hip = -d * 6;
+        head(d * 1.5, -49);
+        seg([0, neckY, hip, hipY]);
+        seg([-2, shY, d * 17 - 2, shY + 17]);
+        seg([2, shY, d * (behind ? 9 : 17) + 2, shY + (behind ? 19 : 14)]);
+        seg([hip, hipY, hip * 0.4 - 8, -11, -8, 0]);
+        seg([hip, hipY, hip * 0.4 + 8, -11, 8, 0]);
+        shoes([-8, 0], [8, 0]);
+      } else if (p.dance === 'egyptian') {
+        // Side-on, like a tomb painting: front arm bent up, back arm bent down, hands
+        // flat; the head slides forward and back over a stiff, flat-footed walk
+        const a = t * 0.1;
+        const jut = Math.sin(a * 2) * 2.5;
+        const bob = Math.abs(Math.cos(a)) * 1.5;
+        head(f * (1 + jut), -49 - bob);
+        seg([0, neckY - bob, 0, hipY - bob]);
+        seg([0, shY - bob, f * (18 - jut), shY - bob, f * (18 - jut), shY - 12 - bob, f * (25 - jut), shY - 12 - bob]);
+        seg([0, shY - bob, -f * (13 + jut), shY - bob, -f * (13 + jut), shY + 11 - bob, -f * (20 + jut), shY + 11 - bob]);
+        const feet = [0, Math.PI].map(ph => {
+          const x = f * Math.cos(a + ph) * 9, y = -Math.max(0, -Math.sin(a + ph)) * 5;   // lifts while swinging forward
+          seg([0, hipY - bob, x * 0.5 + f * 4, -11 + y * 0.6, x, y, x + f * 5, y]);       // bent knee, flat foot
+          return [x, y];
+        });
+        shoes(feet[0], feet[1]);
+      } else {
+        // Cabbage patch: fists together, stirring a big flat circle in front while the
+        // body leans round with them and the knees bounce
+        const a = t * 0.13;
+        const hx = Math.cos(a) * 13, hy = shY + 6 + Math.sin(a) * 6;
+        const lean = Math.cos(a) * 4, dip = 2 + Math.sin(a * 2) * 2;
+        head(lean * 1.4, -49 + dip);
+        seg([lean, neckY + dip, 0, hipY + dip]);
+        seg([lean, shY + dip, lean - 11 + hx * 0.25, shY + dip + 9, hx - 2, hy + dip]);
+        seg([lean, shY + dip, lean + 11 + hx * 0.25, shY + dip + 9, hx + 2, hy + dip]);
+        seg([0, hipY + dip, -9 - dip * 0.6, -11, -8, 0]);
+        seg([0, hipY + dip, 9 + dip * 0.6, -11, 8, 0]);
+        shoes([-8, 0], [8, 0]);
+      }
+      return;
+    }
+
     head(0, -49);
     seg([0, neckY, 0, hipY]);
 
@@ -2335,8 +2412,9 @@
     const electric = p.electric > 0 && p.state !== 'shocked';
     ctx.save();
     // blink while shock-immune after respawning; blink faster as the charge runs out
-    if (p.safe > 0 && Math.floor(p.safe / 5) % 2 === 0) ctx.globalAlpha = 0.35;
-    let color = p.color;
+    const dancing = isDancing(p);
+    if (p.safe > 0 && !dancing && Math.floor(p.safe / 5) % 2 === 0) ctx.globalAlpha = 0.35;
+    let color = dancing ? p.light : p.color;     // brighter, to stand out on the dark win screen
     if (electric && !(p.electric < 120 && Math.floor(p.electric / 6) % 2 === 0)) {
       ctx.shadowColor = '#ffe600';
       ctx.shadowBlur = 16;
@@ -2390,7 +2468,7 @@
       tagY = foot - CROUCH_H - 6;
     } else {
       ctx.translate(cx, foot);
-      const pose = p.climbing ? 'climb' : p.crouch ? 'crouch' : (p.onGround ? 'ground' : 'air');
+      const pose = isDancing(p) ? 'dance' : p.climbing ? 'climb' : p.crouch ? 'crouch' : (p.onGround ? 'ground' : 'air');
       drawFigure(p, pose);
       tagY -= hatLift(p);               // keep the name above the hat
     }
@@ -2399,7 +2477,7 @@
     if (p.state === 'shocked') drawSparks(p, 6);
     else if (electric && Math.random() < 0.7) drawSparks(p, 2);
 
-    ctx.fillStyle = p.color;
+    ctx.fillStyle = dancing ? p.light : p.color;
     ctx.font = 'bold 13px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(p.name, cx, tagY);
@@ -2931,7 +3009,7 @@
     line('• Gun: 3 shots. A hit counts as a fall and sends a rival back to their start.');
     line(`• Lightning: for ${ELECTRIC_FRAMES / 60} seconds, one touch shocks a rival and costs them a fall.`);
     line('• Skull: avoid it! Touching one costs a life and sends you back to your start.');
-    line(`• Invisibility: nobody can see you for ${INVIS_FRAMES / 60} seconds, not even you.`);
+    line(`• Invisibility: nobody can see you for ${INVIS_FRAMES / 60} seconds, not even you. Press shoot to reappear early.`);
     line(`• Shoes: an extra jump in mid-air, ${SHOE_JUMPS} times. They turn yellow with 2 left, red with 1.`);
 
     ctx.textAlign = 'center';
@@ -3218,6 +3296,7 @@
     ctx.fillText(`All-time W–L:   ${record}`, W / 2, H / 2 + 58);
     ctx.font = '18px system-ui, sans-serif';
     ctx.fillText('Press Enter to play again', W / 2, H / 2 + 90);
+    live().filter(isDancing).forEach(drawPlayer);   // the dancers, in front of the dimmed field
   }
 
   // ---------- Main loop (fixed 60 Hz physics) ----------
