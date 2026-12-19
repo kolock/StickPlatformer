@@ -48,8 +48,7 @@
   const ROLL_FRAMES = 11;       // crouching while running forward = a roll this long
   const ROLL_SPEED = 7;
   const ROLL_MIN_SPEED = 3;     // must be running at least this fast to roll
-  const VAULT_V = -8;           // a roll into a crouched player flips up and over them...
-  const VAULT_FRAMES = Math.round(2 * -VAULT_V / 0.6);   // ...for about this long (the time in the air)
+  const CROUCH_SHOVE = 7;       // how hard a roll shoves a crouched player back (about 50px)
   const BULLET_SPEED = 12;
   const GUN_SHOTS = 3;
   const MAX_FALLS = 5;
@@ -1265,7 +1264,7 @@
       jumpHeld: false, downHeld: false, useHeld: false, moveHeld: 0,
       dropTimer: 0, anim: 0,
       crouch: false, stun: 0,
-      roll: 0, rollDir: 1, rollAngle: 0, rollLen: 1, vault: false,
+      roll: 0, rollDir: 1, rollAngle: 0, rollLen: 1,
       shotFall: false,          // a shot already counted this knock-over as a fall
       climbing: null, climbAnim: 0,
       ladderCool: 0,            // frames before holding up can grab a ladder again
@@ -1291,7 +1290,6 @@
     p.state = 'normal';
     p.stun = 0;
     p.roll = 0;
-    p.vault = false;
     p.shotFall = false;
     p.angle = 0;
     p.facing = p.spawnFacing;
@@ -1382,7 +1380,6 @@
 
   function startClimb(p, l) {
     p.roll = 0;
-    p.vault = false;
     setCrouch(p, false);
     p.airJumpUsed = false;      // grabbing a ladder counts as touching down
     p.climbing = l;
@@ -1534,8 +1531,7 @@
         p.rollDir = input;
         p.rollAngle = 0;
       }
-      if (p.vault && p.onGround) { p.vault = false; p.roll = 0; }   // landed after flipping over someone
-      if (p.roll > 0 && !p.onGround && !p.vault) p.roll = 0;     // rolled off an edge
+      if (p.roll > 0 && !p.onGround) p.roll = 0;     // rolled off an edge
 
       // Crouch (only while standing on something); a roll is a crouch too
       setCrouch(p, (down && p.onGround) || p.roll > 0);
@@ -1545,7 +1541,7 @@
 
       // Horizontal movement
       if (p.roll > 0) {
-        // fast at first, easing off; one full somersault over the roll (or vault)
+        // fast at first, easing off; one full somersault over the roll
         p.vx = p.rollDir * ROLL_SPEED * (0.6 + 0.4 * p.roll / p.rollLen);
         p.rollAngle += p.rollDir * 2 * Math.PI / p.rollLen;
         p.roll--;
@@ -1682,18 +1678,7 @@
     p.angle = 0;
     p.climbing = null;
     p.roll = 0;
-    p.vault = false;
     setCrouch(p, false);
-  }
-
-  // A roll into a crouched player: flip up and over them, keeping the roll's speed
-  function startVault(p) {
-    p.vault = true;
-    p.roll = p.rollLen = VAULT_FRAMES;
-    p.rollAngle = 0;
-    p.vy = VAULT_V;
-    p.vx = p.rollDir * ROLL_SPEED;
-    p.onGround = false;
   }
 
   // An electric player touched the victim: the victim loses the round,
@@ -1704,7 +1689,6 @@
     victim.shockTimer = SHOCK_FRAMES;
     victim.climbing = null;
     victim.roll = 0;
-    victim.vault = false;
     victim.vx = victim.vy = 0;
     victim.falling = true;           // so the fall below doesn't count twice
     onFall(victim, true);
@@ -1744,22 +1728,21 @@
 
     let dir = Math.sign(centerX(b) - centerX(a)) || Math.sign(a.vx - b.vx) || 1;
 
-    if (a.roll > 0 && b.roll > 0) {     // two rollers bounce back off each other, one roll's distance
+    // A roll into another roller or a crouched player: both are bumped back. Whoever was
+    // rolling rolls back one roll's distance; a crouched player slides back, still crouched.
+    if (a.crouch && b.crouch && (a.roll > 0 || b.roll > 0)) {
       separate(a, b, dir);
       for (const [p, away] of [[a, -dir], [b, dir]]) {
-        p.roll = p.rollLen = ROLL_FRAMES;
-        p.rollDir = away;
-        p.vx = away * ROLL_SPEED;
+        if (p.roll > 0) {
+          p.roll = p.rollLen = ROLL_FRAMES;
+          p.rollDir = away;
+          p.vx = away * ROLL_SPEED;
+        } else {
+          p.vx = away * CROUCH_SHOVE;
+          p.stun = BUMP_STUN;
+        }
       }
       return;
-    }
-    // A roller hitting a crouched player flips over them; the croucher stays put
-    for (const [roller, croucher] of [[a, b], [b, a]]) {
-      if (roller.roll > 0 && croucher.crouch && croucher.roll === 0) {
-        if (!roller.vault) startVault(roller);
-        croucher.vx = 0;
-        return;
-      }
     }
     if (a.crouch && b.crouch) {         // two crouchers just nudge apart
       separate(a, b, dir);
@@ -1946,7 +1929,6 @@
           p.electric = 0;
           p.climbing = null;
           p.roll = 0;
-          p.vault = false;
           p.vx = p.vy = 0;
           setCrouch(p, false);
         } else if (b.kind === 'lightning') {
@@ -3002,7 +2984,7 @@
     line('• Hold climb (number pad: jump) at a ladder to climb it; press crouch on top of one to climb down.');
     line('• Running into a crouching player trips you, and standing shots fly over them.');
     line('• To roll, crouch while running or press forward while crouched.');
-    line('• A roll trips standing players and flips over crouched ones.');
+    line('• A roll trips standing players, and bounces off crouched ones, bumping both back.');
     line('• A shot just over your head knocks your hat off. Run over a hat to wear it.');
 
     heading('Power-up bubbles');
