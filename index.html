@@ -239,6 +239,8 @@
     puddles = [];
     flyingHats = [];
     meltBubbles = [];
+    groundGuns = [];
+    for (const p of players) p.ghostTimer = 60;
   }
 
   // ---------- Input ----------
@@ -1274,6 +1276,7 @@
       angle: 0, fallDir: 1, downTimer: 0,
       falls: 0, falling: false, out: false, removed: false,
       ammo: 0,
+      ghostTimer: 0,            // frames until this knocked-out player's skull floats in
       dance: 'wave', danceT: 0, // victory dance, and how many frames into it
       invisible: 0,             // frames of invisibility left
       electric: 0, shockTimer: 0, safe: 0,
@@ -1349,6 +1352,10 @@
   let skullTimer = 480;
   let puddles = [];                 // left behind by players who melted
   let flyingHats = [];              // hats shot off players' heads
+  let groundGuns = [];              // guns dropped by tripped players
+  const GHOST_DELAY = 300;          // 5 s before a knocked-out player's used-up skull is replaced
+  const GHOST_SPEED = 2.24;         // top speed of a steered skull (20% slower than before)
+  const GHOST_ACCEL = 0.12;         // how hard it turns: sluggish, so it drifts wide
   let meltBubbles = [];             // bubbles fizzing off melting players and their puddles
   let tick = 0;                     // physics steps since the page loaded (for wobbles)
 
@@ -1604,7 +1611,15 @@
     if (p.dropTimer > 0) p.dropTimer--;
 
     p.x += p.vx;
+    // Jumping into the edge of the screen bounces you back, like bumping into another player
+    const wall = p.x < 0 ? -1 : p.x + p.w > W ? 1 : 0;
+    const hitSpeed = p.vx * wall;
+    const airborne = !p.onGround;
     clampToScreen(p);
+    if (wall && airborne && hitSpeed > 1 && p.state === 'normal') {
+      p.vx = -wall * (3 + hitSpeed * 0.7);
+      p.stun = BUMP_STUN;
+    }
 
     // Move Y and land on platforms
     p.vy = Math.min(MAX_FALL, p.vy + GRAVITY);
@@ -1757,6 +1772,7 @@
       if (!rolling) croucher.vx = 0;   // a roller keeps rolling
       // a roll knocks them 50% further than tripping over a still croucher
       knockOver(other, Math.sign(centerX(croucher) - centerX(other)) || other.facing, rolling ? 7.5 : 5, -8);
+      dropGun(other);
       return;
     }
 
@@ -1792,6 +1808,39 @@
       from: t,       // can't pick it straight back up until they've been clear of it
     });
     playPop();
+  }
+
+  // A tripped player lets go of their gun. It starts with their upward speed but half
+  // their sideways speed, so it comes down halfway to where they land. Once it's on
+  // the ground anyone can pick it up, with the shots it had left.
+  function dropGun(p) {
+    if (p.ammo <= 0) return;
+    groundGuns.push({ x: centerX(p), y: p.y + p.h, vx: p.vx / 2, vy: p.vy, f: p.facing,
+                      ammo: p.ammo, angle: 0, age: 0, landed: false });
+    p.ammo = 0;
+  }
+
+  function updateGroundGuns() {
+    for (const g of groundGuns) {
+      if (!g.landed) {
+        const prevY = g.y;
+        g.age++;
+        g.vy = Math.min(MAX_FALL, g.vy + GRAVITY);
+        g.x = Math.max(10, Math.min(W - 10, g.x + g.vx));
+        g.y += g.vy;
+        g.angle += 0.35 * Math.sign(g.vx || 1);
+        const pl = g.vy > 0 && platforms.find(q => g.x > q.x && g.x < q.x + q.w && prevY <= q.y + 0.01 && g.y >= q.y);
+        if (pl) { g.y = pl.y; g.landed = true; g.angle = 0; }
+        continue;
+      }
+      const p = live().find(q => q.state === 'normal' && !q.falling && !q.climbing &&
+                                 Math.abs(centerX(q) - g.x) < q.w / 2 + 9 && g.y > q.y && g.y < q.y + q.h + 4);
+      if (!p) continue;
+      p.ammo = Math.min(GUN_SHOTS, p.ammo + g.ammo);
+      g.taken = true;
+      playPop();
+    }
+    groundGuns = groundGuns.filter(g => !g.taken && g.y < H + 60);
   }
 
   function updateFlyingHats() {
@@ -1849,9 +1898,26 @@
           knockHatOff(t);
         }
       }
+      // A shot pops the first skull bubble it reaches (steered ones too) and stops there
+      if (!b.dead) {
+        const skull = bubbles.find(q => q.kind === 'skull' && !q.dead &&
+          Math.hypot(Math.max(lo, Math.min(q.x, hi)) - q.x, b.y - q.y) <= q.r);
+        if (skull) {
+          skull.dead = true;
+          b.dead = true;
+          playPop();
+          for (let i = 0; i < 14; i++) {
+            const a = (i / 14) * Math.PI * 2;
+            particles.push({ x: skull.x + Math.cos(a) * skull.r, y: skull.y + Math.sin(a) * skull.r,
+                             vx: Math.cos(a) * 2, vy: Math.sin(a) * 2,
+                             life: 18, max: 18, size: 2.5, color: '#b9a6d6' });
+          }
+        }
+      }
       if (b.x < -20 || b.x > W + 20) b.dead = true;
     }
     bullets = bullets.filter(b => !b.dead);
+    bubbles = bubbles.filter(q => !q.dead);        // popped skulls are gone before they can touch anyone
   }
 
   // ---------- Power-up bubbles ----------
@@ -1901,11 +1967,28 @@
     }
     // Skull bubbles come on their own timer, so power-ups spawn just as often as before
     if (!matchOver() && --skullTimer <= 0) {
-      if (powerOn.skull && (unlimited.skull || !bubbles.some(b => b.kind === 'skull'))) spawnBubble('skull');
+      if (powerOn.skull && (unlimited.skull || !bubbles.some(b => b.kind === 'skull' && !b.pilot))) spawnBubble('skull');
       skullTimer = Math.round(rand(SKULL_EVERY[0], SKULL_EVERY[1]));
+    }
+    // In 3 and 4 player matches, each knocked-out player steers a skull of their own
+    // (unless skulls are switched off). A used-up one is replaced after a few seconds.
+    if (players.length >= 3 && powerOn.skull && !matchOver()) {
+      for (const p of players) {
+        if (!p.removed || bubbles.some(b => b.pilot === p) || --p.ghostTimer > 0) continue;
+        spawnBubble('skull');
+        bubbles[bubbles.length - 1].pilot = p;
+        p.ghostTimer = GHOST_DELAY;
+      }
     }
     for (const b of bubbles) {
       b.t += 0.05;
+      if (b.pilot && b.inside && !matchOver()) {      // steered with the pilot's own controls
+        const inp = playerInput(b.pilot);
+        b.vx += ((inp.right ? 1 : 0) - (inp.left ? 1 : 0)) * GHOST_ACCEL;
+        b.vy += ((inp.down ? 1 : 0) - (inp.jump || inp.climbUp ? 1 : 0)) * GHOST_ACCEL;
+        const sp = Math.hypot(b.vx, b.vy);
+        if (sp > GHOST_SPEED) { b.vx *= GHOST_SPEED / sp; b.vy *= GHOST_SPEED / sp; }
+      }
       b.x += b.vx;
       b.y += b.vy + Math.sin(b.t) * 0.4;
       if (!b.inside) {
@@ -1986,6 +2069,7 @@
     }
     particles = particles.filter(q => q.life > 0);
     updateFlyingHats();
+    updateGroundGuns();
     updateMeltBubbles();
     for (const d of puddles) {                // a left-behind puddle keeps fizzing as it fades
       if (Math.random() < 0.2 * d.life / d.max) spawnMeltBubble(d.light, d.color, d.x + rand(-24, 24), d.y - rand(0, 3), 0.7);
@@ -2082,7 +2166,7 @@
   }
 
   // Skull icon centered on (x, y), about 22px tall
-  function drawSkull(x, y) {
+  function drawSkull(x, y, eyeColor = '#2a1d33') {
     ctx.save();
     ctx.translate(x, y);
     ctx.fillStyle = '#f2efe6';
@@ -2095,12 +2179,13 @@
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-    ctx.fillStyle = '#2a1d33';
+    ctx.fillStyle = eyeColor;
     for (const ex of [-3.8, 3.8]) {                // eye sockets
       ctx.beginPath();
       ctx.ellipse(ex, -2, 2.8, 3.2, 0, 0, Math.PI * 2);
       ctx.fill();
     }
+    ctx.fillStyle = '#2a1d33';
     ctx.beginPath();                              // nose
     ctx.moveTo(0, 2.5); ctx.lineTo(-1.5, 5); ctx.lineTo(1.5, 5);
     ctx.closePath();
@@ -2484,8 +2569,8 @@
   }
 
   // The picture inside a bubble, centered on the origin
-  function drawPowerIcon(kind) {
-    if (kind === 'skull') drawSkull(0, 0);
+  function drawPowerIcon(kind, pilot = null) {
+    if (kind === 'skull') drawSkull(0, 0, pilot ? pilot.color : undefined);   // a steered skull has its pilot's eye color
     else if (kind === 'lightning') drawBolt(0, 0, 1.1);
     else if (kind === 'shoes') drawShoe(1, 6, 1, 1.05);
     else if (kind === 'invis') drawInvisIcon();
@@ -2534,7 +2619,13 @@
       ctx.strokeStyle = 'rgba(255,255,255,0.9)';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-      drawPowerIcon(b.kind);
+      drawPowerIcon(b.kind, b.pilot);
+      if (b.pilot) {                                // whose skull it is
+        ctx.fillStyle = b.pilot.color;
+        ctx.font = 'bold 11px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(b.pilot.name, 0, -b.r - 4);
+      }
       ctx.restore();
     }
   }
@@ -2618,6 +2709,17 @@
       dot(0, -8, 1.6);                                       // button on top
     }
     ctx.restore();
+  }
+
+  function drawGroundGuns() {
+    for (const g of groundGuns) {
+      ctx.save();
+      // leaves the hand at chest height, then tumbles down to the ground
+      ctx.translate(g.x, g.y - (g.landed ? 5 : 5 + Math.max(0, 30 - g.age * 1.5)));
+      ctx.rotate(g.angle);
+      drawGun(-6 * g.f, 0, g.f, 1.2);
+      ctx.restore();
+    }
   }
 
   function drawFlyingHats() {
@@ -2936,7 +3038,7 @@
     ctx.save();
     ctx.fillStyle = 'rgba(0,0,0,0.7)';
     ctx.fillRect(0, 0, W, H);
-    const px = 110, py = 30, pw = W - 220, ph = H - 60;
+    const px = 110, py = 12, pw = W - 220, ph = H - 24;
     ctx.fillStyle = 'rgba(20,24,30,0.95)';
     roundRect(px, py, pw, ph, 14);
     ctx.fill();
@@ -2949,7 +3051,7 @@
     ctx.fillText('How to play', lx, y);
 
     const heading = text => {
-      y += 32;
+      y += 28;
       ctx.font = 'bold 13px system-ui, sans-serif';
       ctx.fillStyle = '#ffd400';
       ctx.fillText(text.toUpperCase(), lx, y);
@@ -2989,8 +3091,10 @@
 
     heading('Power-up bubbles');
     line('• Gun: 3 shots. A hit counts as a fall and sends a rival back to their start.');
+    line('• Get tripped while holding a gun and you drop it. Anyone can pick it up.');
     line(`• Lightning: for ${ELECTRIC_FRAMES / 60} seconds, one touch shocks a rival and costs them a fall.`);
-    line('• Skull: avoid it! Touching one costs a life and sends you back to your start.');
+    line('• Skull: avoid it, or shoot it! Touching one costs a life and sends you back to your start.');
+    line('• Knocked out with 3 or 4 players? You get a skull to steer with your move keys.');
     line(`• Invisibility: nobody can see you for ${INVIS_FRAMES / 60} seconds, not even you. Press shoot to reappear early.`);
     line(`• Shoes: an extra jump in mid-air, ${SHOE_JUMPS} times. They turn yellow with 2 left, red with 1.`);
 
@@ -3312,6 +3416,7 @@
     drawPlatforms();
     drawPuddles();
     drawFlyingHats();
+    drawGroundGuns();
     drawBubbles();
     live().forEach(drawPlayer);
     drawMeltBubbles();
